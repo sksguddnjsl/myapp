@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import engine
 
 engine.B4_A1 = False      # 아래 기준값은 B-4 = 전략14 구성으로 만든 값
+engine.D_BY_BUY = False    # 기준값은 D 계열 손익을 매도일에 적던 때의 값
 path = sys.argv[1] if len(sys.argv) > 1 else "통합_일별자료.xlsx"
 raw = engine.load_cached(path, cache_dir=os.path.dirname(os.path.abspath(path)), progress=print)
 OPT = ["B", "1", "2", "1+2", "A1", "A2", "D", "규칙1", "규칙2", "pce"]
