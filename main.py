@@ -105,7 +105,7 @@ STRAT_DESC = {
     "최적": "아래 '최적 구성'의 전략들을 균등 평균(100만원 기준). 수동이면 직접 고른 전략, 자동이면 후보 중 수익극대화·손실최소화·균등 기준으로 찾은 조합.",
 }
 
-TABS = ["그래프", "요약", "상승·하락", "전·중·후반", "상품별", "월별", "반등율"]
+TABS = ["그래프", "요약", "상승·하락", "전·중·후반", "상품별", "월별", "일별", "반등율"]
 
 C_BG = (0.016, 0.047, 0.094, 1)
 C_CARD = (0.039, 0.094, 0.169, 1)
@@ -286,6 +286,19 @@ def tab_monthly(res):
     rows.append(["합계", res["n"], "", "", ""] + [won(sum(m["vals"][s] for m in res["months"])) for s in o])
     note = "월등락 = 월말 종가 ÷ 전월 마지막 종가 - 1 (9월은 09-28 첫 지수 기준). 평균반등 = 일별 반등율의 월 평균"
     widths = [56, 46, 76, 70, 70] + [88] * len(o)
+    return note, heads, rows, widths, (), (len(rows) - 1,)
+
+
+def tab_daily(res):
+    o = res["order"]
+    prov = set(res.get("provisional") or [])
+    heads = ["날짜", "코스피", "등락", "반등"] + [L(s) for s in o]
+    rows = [[d["date"][5:] + ("*" if d["date"] in prov else ""), "{:,.2f}".format(d["close"]), pct(d["chg"], 2),
+             "%.2f%%" % d["rebound"]] + [won(d["vals"][s]) for s in o]
+            for d in reversed(res["daily"])]
+    rows.append(["합계", "", "", ""] + [won(sum(d["vals"][s] for d in res["daily"])) for s in o])
+    note = "최근 날짜부터. 값은 전략별 하루 손익(원)" + (" · * = 잠정 자료" if prov else "")
+    widths = [60, 76, 70, 64] + [88] * len(o)
     return note, heads, rows, widths, (), (len(rows) - 1,)
 
 
@@ -739,7 +752,7 @@ def detail_stats(res, s):
 
 
 BUILDERS = {"요약": tab_summary, "상승·하락": tab_updown, "전·중·후반": tab_halves, "상품별": tab_product,
-            "월별": tab_monthly, "반등율": tab_rebound}
+            "월별": tab_monthly, "일별": tab_daily, "반등율": tab_rebound}
 
 
 # ------------------------------------------------------------------ 앱
@@ -1958,15 +1971,14 @@ class BacktestApp(App):
             w.bind(on_release=lambda *_: self._set_detail_chase(key, name, opt, not chase))
         grid.add_widget(w)
         cut = best["cut"]
-        lines = ["선택 구간(앞 %d일): %s → %s" % (cut, won(best["train"][0] * k), won(best["train"][1] * k)),
-                 "확인 구간(뒤 %d일): %s → %s" % (best["n"] - cut, won(best["check"][0] * k), won(best["check"][1] * k)),
-                 "MDD 선정: %s → %s" % (won(best["train_mdd"][0] * k), won(best["train_mdd"][1] * k)),
-                 "MDD 확인: %s → %s" % (won(best["check_mdd"][0] * k), won(best["check_mdd"][1] * k))]
+        card.add_widget(_wrap("기본 → 최적화 (선정 앞 %d일 · 확인 뒤 %d일)" % (cut, best["n"] - cut), 11, C_AMBER))
+        rows = [[label] + [won(v * k) for v in (best[key_][0], best[key_][1], best[key_][1] - best[key_][0])]
+                for label, key_ in (("선정 손익", "train"), ("확인 손익", "check"), ("선정 MDD", "train_mdd"), ("확인 MDD", "check_mdd"))]
+        card.add_widget(make_table(["구분", "기본", "최적화", "차이"], rows, [70, 80, 80, 70], fit=Window.width - dp(62)))
         if best["opt"] == trading_opt.DEFAULT:
-            lines.append("기본보다 나은 조합이 없습니다.")
+            card.add_widget(_wrap("기본보다 나은 조합이 없습니다.", 11, C_AMBER))
         elif best["check"][1] <= best["check"][0]:
-            lines.append("확인 구간에서 나아지지 않았습니다. 과최적화 가능성이 큽니다.")
-        card.add_widget(_wrap("기본 → 최적화\n" + "\n".join(lines), 11, C_AMBER))
+            card.add_widget(_wrap("확인 구간에서 나아지지 않았습니다. 과최적화 가능성이 큽니다.", 11, C_AMBER))
         pick = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
         for label, flag in (("실매매", False), ("최적값", True)):
             b = _btn(label, C_BLUE if opt == (best["opt"] if flag else trading_opt.DEFAULT) else C_BTN, radius=10, font_size=sp(12))
@@ -3122,7 +3134,7 @@ class BacktestApp(App):
         lb = Label(text=note, size_hint_y=None, font_size=sp(11), color=C_MUTED, halign="left")
         lb.bind(width=lambda w, v: setattr(w, "text_size", (v, None)),
                 texture_size=lambda w, v: setattr(w, "height", v[1]))
-        table = make_table(heads, rows, widths, red, bold, pn=(name != "일별"))
+        table = make_table(heads, rows, widths, red, bold)
         sv = self.page.table = TableView(table, size_hint_y=None, height=table.height + dp(8))
         self.body.add_widget(lb)
         self.body.add_widget(sv)
