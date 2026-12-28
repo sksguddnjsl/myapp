@@ -7,7 +7,7 @@ import consensus_pick as cp
 
 TRADES = True      # False 면 거래 내역 생략(문서가 크게 줄어듦)
 ALL_ON = ("양방향", "10:00", "14:30", 1, 1.0, 2, 30)     # '모든 옵션 ON' 에 쓰는 값
-won = tr.won
+won = lambda x: format(round(x), ",")
 
 
 def variants():

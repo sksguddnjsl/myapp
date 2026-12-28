@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
 """랭킹 유지 점검: 5일·10일 구간마다 여섯 기준으로 단독 전략 순위를 다시 매기고 유지율을 비교한다."""
-import re, traceback
 from itertools import combinations
-import keep_awake
 import strategy_score
 
 MODES = ("수익극대화", "손실최소화", "균등", "상승일", "하락일", "양방향")
@@ -11,9 +9,6 @@ TOP = 5
 TOPS = (5, 10)
 FLOOR = [1.0]          # 균등 기준의 MDD 하한(원) = 기준 금액의 0.5%
 UPS = []               # 날짜별 상승일 여부(series_of 가 채운다). 구간은 [a:b] 로 같이 자른다
-
-won = lambda x: format(round(x), ",")
-base_name = lambda n: re.sub(r"( 외\d+)+$", "", n)       # 합쳐진 이름의 '외N' 제거
 
 def series_of(data, k=1.0):
     """전체전략 결과 -> (날짜, {이름: 일손익}). k = 투자금/기준금액. 손익이 완전히 같은 전략은 하나로 합친다."""
@@ -199,7 +194,8 @@ def side_head(side):
 def _thirds(v, ups, side):
     """참고 표시(정렬에는 쓰지 않음): 전/중/후반 중 해당 방향 흑자 구간 수. 양방향은 둘 다 흑자여야 함. ★ = 세 구간 모두."""
     n, good, seen = len(v), 0, 0
-    for a, b in strategy_score.third_bounds(n):
+    for p in range(3):
+        a, b = n * p // 3, n * (p + 1) // 3
         up, down = _sides(v[a:b], ups[a:b])
         need = [up] if side == SIDES[0] else [down] if side == SIDES[1] else [up, down]
         if all(need):
@@ -285,71 +281,25 @@ def review(data, hidden=(), amount=None):
     dates, series = series_of(data, k)
     return "\n\n".join(["\n".join(out), strategy_score.report(data, k), side_report(data, series), report(dates, series)])
 
-# ---------------------------------------------------------------- 화면 공통 (ui = main.py 의 globals())
-def page(ui, name):
-    """(Screen, 내용을 쌓을 세로 상자)"""
-    scr = ui["Screen"](name=name)
+# ---------------------------------------------------------------- 화면 (ui = main.py 의 globals())
+def build(app, ui):
+    scr = ui["Screen"](name="rank")
     scroll = ui["ScrollView"](do_scroll_x=False, bar_width=0)
     root = ui["_column"](padding=[ui["dp"](16)] * 4, spacing=10)
     scroll.add_widget(root)
     scr.add_widget(scroll)
-    return scr, root
-
-def chips(ui, root, state, key, values, label, draw):
-    """state[key] 를 고르는 버튼 한 줄."""
-    box = ui["BoxLayout"](size_hint_y=None, height=ui["dp"](40), spacing=ui["dp"](6))
-    for v in values:
-        on = state[key] == v
-        b = ui["_btn"](label % v, ui["C_BLUE"] if on else ui["C_BTN"], radius=10, font_size=ui["sp"](13))
-        b.color = ui["C_ON"] if on else ui["C_TEXT"]
-        b.bind(on_release=lambda w, v=v: (state.update({key: v}), draw()))
-        box.add_widget(b)
-    root.add_widget(box)
-
-def other_chase(app, res):
-    """추격금지를 반대로 한 재현 결과. 실패하면 None."""
-    try:
-        import trading_bridge
-        return trading_bridge.run_all(res["path"], delay=res["delay"], slip=res["slip"],
-                                      cache_dir=app.user_data_dir, chase=not res.get("chase"))
-    except Exception:
-        traceback.print_exc()
-        return None
-
-def export_job(app, ui, title, message, temp, name, make, fail="저장 실패"):
-    """별도 스레드에서 make() 로 temp 파일을 만들고, 화면 스레드에서 저장한다."""
-    from kivy.clock import Clock
-    from kivy.uix.popup import Popup
-    popup = Popup(title=title, content=ui["_wrap"](message, 13, (1, 1, 1, 1)), size_hint=(0.9, 0.3), auto_dismiss=False)
-    popup.open()
-
-    def finish(err):
-        popup.dismiss()
-        try:
-            if err:
-                raise RuntimeError(err)
-            app._export = (temp, name, "")
-            app._save_to_folder()
-        except Exception as e:
-            traceback.print_exc()
-            app._notice("%s: %s" % (fail, e))
-
-    def work():
-        err = None
-        try:
-            make()
-        except BaseException as e:
-            traceback.print_exc()
-            err = "%s: %s" % (type(e).__name__, e)
-        Clock.schedule_once(lambda dt: finish(err))
-
-    keep_awake.Thread(target=work, daemon=True).start()
-
-# ---------------------------------------------------------------- 랭킹 화면
-def build(app, ui):
-    scr, root = page(ui, "rank")
     state = {"size": SIZES[0], "mode": MODES[0], "top": TOPS[0], "side": SIDES[0]}
     dp, sp, text, wrap, btn = (ui[k] for k in ("dp", "sp", "_text", "_wrap", "_btn"))
+
+    def chips(key, values, label):
+        box = ui["BoxLayout"](size_hint_y=None, height=dp(40), spacing=dp(6))
+        for v in values:
+            on = state[key] == v
+            b = btn(label % v, ui["C_BLUE"] if on else ui["C_BTN"], radius=10, font_size=sp(13))
+            b.color = ui["C_ON"] if on else ui["C_TEXT"]
+            b.bind(on_release=lambda w, v=v: (state.update({key: v}), draw()))
+            box.add_widget(b)
+        root.add_widget(box)
 
     def table(head, rows, widths):
         from kivy.core.window import Window      # 첫 진입 때는 root.width 가 아직 정해지지 않아 화면 폭을 쓴다
@@ -386,21 +336,50 @@ def build(app, ui):
             temp = os.path.join(app.user_data_dir, "rank_tab.xlsx")
             name = "랭킹점검_TOP%d_%s.xlsx" % (top, datetime.now().strftime("%Y%m%d_%H%M"))
             res, amount = app.trade_res, app.trade_amount
+            import keep_awake
+            from kivy.clock import Clock
+            from kivy.uix.popup import Popup
+            popup = Popup(title="엑셀 저장 중", content=ui["_wrap"]("전 전략 상세분석(옵션 ON/OFF) 계산 중입니다. 몇 분 걸릴 수 있습니다.", 13, (1, 1, 1, 1)),
+                          size_hint=(0.9, 0.3), auto_dismiss=False)
+            popup.open()
 
-            def make():
-                import detail_export
-                detail_export.add_sheets(wb, data, res, other_chase(app, res), amount, k)
-                wb.save(temp)
+            def finish(err):
+                popup.dismiss()
+                try:
+                    if err:
+                        raise RuntimeError(err)
+                    app._export = (temp, name, "")
+                    app._save_to_folder()
+                except Exception as e:
+                    app._notice("저장 실패: %s" % e)
 
-            export_job(app, ui, "엑셀 저장 중", "전 전략 상세분석(옵션 ON/OFF) 계산 중입니다. 몇 분 걸릴 수 있습니다.", temp, name, make)
+            def work():
+                err = None
+                try:
+                    import traceback, unified, detail_export
+                    other = None
+                    try:
+                        other = unified.run_all(res["path"], delay=res["delay"], slip=res["slip"],
+                                                cache_dir=app.user_data_dir, chase=not res.get("chase"))
+                    except Exception:
+                        traceback.print_exc()
+                    detail_export.add_sheets(wb, data, res, other, amount, k)
+                    wb.save(temp)
+                except BaseException as e:
+                    traceback.print_exc()
+                    err = "%s: %s" % (type(e).__name__, e)
+                Clock.schedule_once(lambda dt: finish(err))
+
+            keep_awake.Thread(target=work, daemon=True).start()
         except Exception as e:
+            import traceback
             traceback.print_exc()
             app._notice("저장 실패: %s: %s" % (type(e).__name__, e))
 
     def draw():
         root.clear_widgets()
         root.add_widget(text("랭킹 유지 점검", 20, ui["C_TEAL"], bold=True, h=32))
-        chips(ui, root, state, "top", TOPS, "TOP %d", draw)
+        chips("top", TOPS, "TOP %d")
         b = btn("엑셀 저장", ui["C_BTN"], radius=10, font_size=sp(13))
         b.bind(on_release=lambda *_: save())
         root.children[0].add_widget(b)          # TOP 5 · TOP 10 옆
@@ -420,14 +399,14 @@ def build(app, ui):
         else:
             root.add_widget(wrap("거래일이 9일 미만이라 채점하지 않습니다.", 11, ui["C_MUTED"]))
         root.add_widget(text("상승일 · 하락일 · 양방향 순위", 14, ui["C_GOLD"], bold=True, h=24))
-        chips(ui, root, state, "side", SIDES, "%s", draw)
+        chips("side", SIDES, "%s")
         root.add_widget(wrap("구간(참고) = 전·중·후반 중 흑자 수, ★ 전부. 상승일·하락일은 장 마감 뒤에야 알 수 있습니다.", 11, ui["C_MUTED"]))
         table(side_head(state["side"]), side_rank(data, series, state["side"])[:state["top"]], [32, 100, 52, 52, 52, 52, 40])
         root.add_widget(text("유지율 비교", 14, ui["C_GOLD"], bold=True, h=24))
         table(HEAD, summary(dates, series, state["top"]), [40, 70, 50, 50, 60, 60])
-        chips(ui, root, state, "size", SIZES, "%d일 간격", draw)
-        chips(ui, root, state, "mode", MODES[:3], "%s", draw)
-        chips(ui, root, state, "mode", MODES[3:], "%s", draw)
+        chips("size", SIZES, "%d일 간격")
+        chips("mode", MODES[:3], "%s")
+        chips("mode", MODES[3:], "%s")
         r = analyze(dates, series, state["size"], state["mode"], state["top"])
         root.add_widget(text("지속 구성 랭킹 TOP %d" % state["top"], 14, ui["C_GOLD"], bold=True, h=24))
         for i, x in enumerate(steady(dates, series, state["size"], state["mode"], state["top"]), 1):

@@ -6,30 +6,6 @@ import re
 import sys
 
 
-def _show_crash(etype, value, tb):
-    """시작 중 오류를 화면에 보여 주고 클립보드에 복사한다(앱이 그냥 꺼지지 않게)."""
-    import traceback
-    text = "".join(traceback.format_exception(etype, value, tb))
-    print(text)
-    from kivy.base import runTouchApp
-    from kivy.core.clipboard import Clipboard
-    from kivy.uix.label import Label
-    from kivy.uix.scrollview import ScrollView
-    try:
-        Clipboard.copy(text)
-    except Exception:
-        traceback.print_exc()
-    label = Label(text=text, size_hint_y=None, padding=(20, 60), halign="left", valign="top")
-    label.bind(width=lambda w, x: setattr(w, "text_size", (x, None)),
-               texture_size=lambda w, x: setattr(w, "height", x[1]))
-    view = ScrollView()
-    view.add_widget(label)
-    runTouchApp(view)
-
-
-sys.excepthook = _show_crash
-
-
 def _find_here():
     """Pydroid3는 exec()로 실행해 __file__ 이 없다. engine.py가 있는 폴더를 찾아 경로에 추가한다."""
     try:
@@ -82,7 +58,7 @@ from kivy.uix.textinput import TextInput
 from kivy.utils import escape_markup, platform
 
 import engine
-import trading_bridge
+import unified
 import live_rules
 import strategy_score
 
@@ -104,16 +80,8 @@ NIGHT = ("D2", "D2x1", "규칙1", "규칙2")          # 종외기30(D)의 상세
 DEFAULT_ON = ("B", "B-1", "B-2", "B-3", "A1", "A2", "D")      # 처음부터 켜 두는 전략
 SLOT_NAMES = ("최적",) + engine.SLOTS
 # 랭킹(전체전략) 키 -> 같은 규칙의 메인화면 칩
-MAIN_EQ = dict(strategy_score.BOT_EQ, s15d="A1")
+MAIN_EQ = {"s15": "B", "s15a": "B-1", "s15b": "B-2", "s15c": "B-3", "s15d": "A1", "amom": "A2", "amom_a1": "A1"}
 EXTRA_COLORS = ((1.0, 0.55, 0.2, 1), (0.6, 1.0, 0.8, 1), (0.85, 0.7, 1.0, 1), (1.0, 0.9, 0.6, 1), (0.6, 0.85, 1.0, 1))
-
-
-def _main_eq(key):
-    """랭킹 키와 같은 규칙의 메인화면 칩 이름(없으면 None)."""
-    eq = MAIN_EQ.get(key) or (key[2:] if key.startswith("M:") else None)
-    return "A1" if eq == "B-4" else eq
-
-
 L = engine.label          # 화면 표시 이름
 STRAT_DESC = {
     "최적1": "'수동 구성'에서 최적1로 고른 전략들의 균등 평균(100만원 기준).",
@@ -1552,7 +1520,7 @@ class BacktestApp(App):
             for path in paths:                   # 날짜가 없는 자료는 건너뛰고 다음 후보
                 say("자료 읽는 중")
                 try:
-                    res = trading_bridge.run_all(path, progress=say, delay=delay, slip=slip,
+                    res = unified.run_all(path, progress=say, delay=delay, slip=slip,
                                                  cache_dir=self.user_data_dir, chase=chase)
                     used, err = path, None
                     break
@@ -1583,7 +1551,7 @@ class BacktestApp(App):
                         need |= set(combos[n])
                     if need & {"1", "2", "1+2", "B-1", "B-2", "B-3"}:
                         need.add("B")
-                    swap = trading_bridge.build_override(main_path, [k for k in BEST_POOL if k in need], delay, slip, chase,
+                    swap = unified.build(main_path, [k for k in BEST_POOL if k in need], delay, slip, chase,
                                          cache_dir=self.user_data_dir, progress=say)
                     keys = list(MAIN_ROWS + NIGHT) + mixes
                     out = engine.run_backtest(raw, keys, override=swap, progress=say,
@@ -2068,7 +2036,7 @@ class BacktestApp(App):
         def work():
             err = None
             try:
-                run = trading_bridge.run_all(full["path"], delay=full["delay"], slip=full["slip"],
+                run = unified.run_all(full["path"], delay=full["delay"], slip=full["slip"],
                                       cache_dir=self.user_data_dir, chase=True)
                 self._chase_run = (full, run)
             except BaseException as e:
@@ -2810,10 +2778,10 @@ class BacktestApp(App):
                 need |= set(v)
             if self.auto:
                 need |= set(POOL)
-            if need & {"1", "2", "1+2", "B-1", "B-2", "B-3"} or not need & set(trading_bridge.BOT):
+            if need & {"1", "2", "1+2", "B-1", "B-2", "B-3"} or not need & set(unified.BOT):
                 need.add("B")
             x = self.exec_opt
-            swap = trading_bridge.build_override(path, [k for k in BEST_POOL if k in need], x["delay"], x["slip"], x["chase"],
+            swap = unified.build(path, [k for k in BEST_POOL if k in need], x["delay"], x["slip"], x["chase"],
                                  cache_dir=self.user_data_dir, progress=prog)
             prog("계산 중...")
             res = engine.run_backtest(raw, opts, override=swap, progress=prog, capital=self.caps, best=self.best, auto=self.auto, auto_pool=(POOL if self.auto else None), auto_main=self.auto_main,
@@ -2975,13 +2943,15 @@ class BacktestApp(App):
         return out
 
     def in_main(self, key):
-        eq = _main_eq(key)
+        eq = MAIN_EQ.get(key) or (key[2:] if key.startswith("M:") else None)
+        eq = "A1" if eq == "B-4" else eq
         return self.checks[eq].active if eq in self.checks else "X:" + key in self.extra
 
     def toggle_main(self, key, name):
         if not key:
             return "%s: 추가할 수 없는 항목입니다" % name
-        eq = _main_eq(key)
+        eq = MAIN_EQ.get(key) or (key[2:] if key.startswith("M:") else None)
+        eq = "A1" if eq == "B-4" else eq
         if eq in self.checks:
             on = not self.checks[eq].active
             self.checks[eq].state = "down" if on else "normal"
@@ -3350,7 +3320,7 @@ class BacktestApp(App):
                 kw = dict(progress=step, capital=caps, max_entries=live_rules.MAX_ENTRIES, delay=cfg["delay"],
                           slip=cfg["slip"], start_date=start or None, end_date=end or None, chase=on,
                           slots={n: combos[n] for n in engine.SLOTS}, extra=cfg["extra"])
-                kw["override"] = trading_bridge.build_override(cfg["path"], BEST_POOL, cfg["delay"], cfg["slip"], on,
+                kw["override"] = unified.build(cfg["path"], BEST_POOL, cfg["delay"], cfg["slip"], on,
                                                cache_dir=self.user_data_dir, progress=step)
                 auto = dict(auto="전체", auto_pool=POOL, auto_main=sel)
                 if sel == "수동" and combos["최적"]:       # 최적 곡선은 직접 고른 구성, 순위표는 자동 탐색

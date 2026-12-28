@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """랭킹 진입 전략 모음 화면 + 최고 전략 선정 레포트(HTML) 저장. v1 (2026-12-26)"""
-import os, traceback
+import os, re, threading, traceback
+import keep_awake
 from datetime import datetime
 from html import escape
 import strategy_score
@@ -8,7 +9,8 @@ import trading_rank as tr
 
 SHORT = ("수익", "방어", "균등", "상승", "하락", "양방")
 ALL = tr.MODES[5]
-base, won = tr.base_name, tr.won
+base = lambda n: re.sub(r"( 외\d+)+$", "", n)
+won = lambda x: format(round(x), ",")
 
 
 def stat(v, ups):
@@ -118,7 +120,7 @@ def make_html(a, data, k, top, cond):
                 [[n, len(x), won(sum(x)), won(sum(x) / max(len(x), 1)), "%.0f%%" % (100 * sum(y > 0 for y in x) / max(len(x), 1))] for n, x in sides])]
         n = len(v)
         out += ["<h3>전·중·후반</h3>", table(["구간", "총손익", "MDD", "상승일평균", "하락일평균"],
-                [[name] + row(v[lo:hi], ups[lo:hi]) for name, (lo, hi) in zip(("전반", "중반", "후반"), strategy_score.third_bounds(n))])]
+                [[name] + row(v[n * p // 3:n * (p + 1) // 3], ups[n * p // 3:n * (p + 1) // 3]) for p, name in enumerate(("전반", "중반", "후반"))])]
         months = sorted({x[:7] for x in d})
         out += ["<h3>월별</h3>", table(["월", "손익", "거래일"], [[mo, won(sum(x for x, day in zip(v, d) if day[:7] == mo)), sum(day[:7] == mo for day in d)] for mo in months])]
         if trades:
@@ -141,7 +143,11 @@ def make_html(a, data, k, top, cond):
 
 
 def build(app, ui):
-    scr, root = tr.page(ui, "rankpick")
+    scr = ui["Screen"](name="rankpick")
+    scroll = ui["ScrollView"](do_scroll_x=False, bar_width=0)
+    root = ui["_column"](padding=[ui["dp"](16)] * 4, spacing=10)
+    scroll.add_widget(root)
+    scr.add_widget(scroll)
     state = {"top": tr.TOPS[0]}
     dp, sp, text, wrap, btn = (ui[x] for x in ("dp", "sp", "_text", "_wrap", "_btn"))
 
@@ -156,21 +162,49 @@ def build(app, ui):
                                           fit=Window.width - dp(32), on_row=on_row))
 
     def save(a, data, k):
+        """분석·전수탐색이 오래 걸려 별도 스레드에서 만들고, 저장은 화면 스레드에서 한다."""
+        from kivy.clock import Clock
+        from kivy.uix.popup import Popup
         res, amount = app.trade_res, app.trade_amount
+        popup = Popup(title="레포트 작성 중", content=wrap("조합 전수탐색까지 계산합니다. 몇 분 걸릴 수 있습니다.", 13, (1, 1, 1, 1)),
+                      size_hint=(0.9, 0.3), auto_dismiss=False)
+        popup.open()
         name = "KOSPI200_구성전략_분석보고서_%s.docx" % datetime.now().strftime("%Y%m%d_%H%M")
         temp = os.path.join(app.user_data_dir, "report.docx")
 
-        def make():
-            import report_docx, detail_export
-            other = tr.other_chase(app, res)
-            dates = [d["date"] for d in data["market"]]
-            cond = ("%s ~ %s (%d거래일) · 구성당 원금 %d만원(명목) · 지연 %s분 · 슬리피지 %s틱 · 수수료 %s · 추격금지 %s · 손익: %s · 상승·하락 구분: 시가 대비 종가" % (
-                dates[0], dates[-1][5:], len(dates), amount // 10000, res.get("delay", "-"), res.get("slip", "-"),
-                report_docx.FEE_TEXT, "적용" if res.get("chase") else "미적용", res.get("source", "-")))
-            report_docx.make(temp, a, dict(data, rows=data["rows"] + data.get("night_rows", [])), res.get("px") or {}, amount, cond, k,
-                             extra=lambda doc: detail_export.append(doc, data, res, other, amount, k))
+        def finish(err):
+            popup.dismiss()
+            try:
+                if err:
+                    raise RuntimeError(err)
+                app._export = (temp, name, "")
+                app._save_to_folder()
+            except Exception as e:
+                traceback.print_exc()
+                app._notice("레포트 저장 실패: %s" % e)
 
-        tr.export_job(app, ui, "레포트 작성 중", "조합 전수탐색까지 계산합니다. 몇 분 걸릴 수 있습니다.", temp, name, make, "레포트 저장 실패")
+        def work():
+            err = None
+            try:
+                import report_docx, detail_export, unified
+                other = None
+                try:
+                    other = unified.run_all(res["path"], delay=res["delay"], slip=res["slip"],
+                                            cache_dir=app.user_data_dir, chase=not res.get("chase"))
+                except Exception:
+                    traceback.print_exc()
+                dates = [d["date"] for d in data["market"]]
+                cond = ("%s ~ %s (%d거래일) · 구성당 원금 %d만원(명목) · 지연 %s분 · 슬리피지 %s틱 · 수수료 %s · 추격금지 %s · 손익: %s · 상승·하락 구분: 시가 대비 종가" % (
+                    dates[0], dates[-1][5:], len(dates), amount // 10000, res.get("delay", "-"), res.get("slip", "-"),
+                    report_docx.FEE_TEXT, "적용" if res.get("chase") else "미적용", res.get("source", "-")))
+                report_docx.make(temp, a, dict(data, rows=data["rows"] + data.get("night_rows", [])), res.get("px") or {}, amount, cond, k,
+                                 extra=lambda doc: detail_export.append(doc, data, res, other, amount, k))
+            except BaseException as e:
+                traceback.print_exc()
+                err = "%s: %s" % (type(e).__name__, e)
+            Clock.schedule_once(lambda dt: finish(err))
+
+        keep_awake.Thread(target=work, daemon=True).start()
 
     def draw():
         root.clear_widgets()

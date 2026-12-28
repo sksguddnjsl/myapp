@@ -6,13 +6,14 @@ OFF : 같은 전략들의 균등분할 손익
 import threading, traceback
 import keep_awake
 from bisect import bisect_right
-import engine, live_rules, strategy_score
+import strategy_score
 import trading_rank as tr
+import rank_pick as rp
 
 PARTIAL = 1.0 / 3.0
-FEE = engine.FEE
-CHASE = live_rules.CHASE_BP / 1e4      # 추격금지 기준
-MAX_BUYS = live_rules.MAX_ENTRIES      # 하루 신규 진입 한도
+FEE = 0.000037       # 편도 0.0037% (engine.py 와 같음)
+CHASE = 0.01         # 추격금지: 당일 첫 지수 대비 +1%
+MAX_BUYS = 2         # 하루 신규 진입 한도 (live_rules.MAX_ENTRIES 와 같음)
 
 
 def _sec(t):
@@ -99,7 +100,7 @@ def universe(data, series):
     keys = {r["name"]: r["key"] for r in data["rows"] + data.get("hidden_rows", [])}
     out = {}
     for name in series:
-        key = keys.get(tr.base_name(name), "")
+        key = keys.get(rp.base(name), "")
         if key and not key.startswith("M:") and any((r.get(key) or {}).get("tr") for r in data["recs"].values()):
             out[name] = key
     return out
@@ -155,10 +156,24 @@ def compare(data, res, amount, top):
 
 
 def build(app, ui):
-    scr, root = tr.page(ui, "consensus")
+    scr = ui["Screen"](name="consensus")
+    scroll = ui["ScrollView"](do_scroll_x=False, bar_width=0)
+    root = ui["_column"](padding=[ui["dp"](16)] * 4, spacing=10)
+    scroll.add_widget(root)
+    scr.add_widget(scroll)
     state = {"top": tr.TOPS[0], "size": tr.SIZES[0], "mode": tr.MODES[0], "key": None, "rows": None, "busy": False, "err": ""}
     dp, sp, text, wrap, btn = (ui[x] for x in ("dp", "sp", "_text", "_wrap", "_btn"))
-    won = tr.won
+    won = rp.won
+
+    def chips(key, values, label):
+        box = ui["BoxLayout"](size_hint_y=None, height=dp(40), spacing=dp(6))
+        for v in values:
+            on = state[key] == v
+            b = btn(label % v, ui["C_BLUE"] if on else ui["C_BTN"], radius=10, font_size=sp(13))
+            b.color = ui["C_ON"] if on else ui["C_TEXT"]
+            b.bind(on_release=lambda w, v=v: (state.update({key: v}), draw()))
+            box.add_widget(b)
+        root.add_widget(box)
 
     def table(head, rows, widths, bold=()):
         from kivy.core.window import Window
@@ -188,7 +203,7 @@ def build(app, ui):
         root.add_widget(text("합의매매 비교", 20, ui["C_TEAL"], bold=True, h=32))
         root.add_widget(wrap("ON: 모두 같은 방향 100% · 50%% 초과 1/3 · 50%% 이하 매매 금지\nOFF: 같은 전략 균등분할\n"
                              "직전 5일·10일 랭킹으로 고른 전략을 다음 구간에 적용. 거래 내역이 없는 메인 전략은 제외." .replace("%%", "%"), 12, ui["C_MUTED"]))
-        tr.chips(ui, root, state, "top", tr.TOPS, "TOP %d", draw)
+        chips("top", tr.TOPS, "TOP %d")
         res = app.trade_res
         if not res:
             root.add_widget(wrap("전체전략 화면에서 먼저 실행해 주세요.", 13, ui["C_MUTED"]))
@@ -208,9 +223,9 @@ def build(app, ui):
               [["%d일" % r["size"], r["mode"], won(r["on"]), won(r["on_mdd"]), won(r["off"]), won(r["off_mdd"]),
                 won(r["on"] - r["off"]), str(r["count"])] for r in rows],
               [30, 62, 56, 52, 56, 52, 54, 32], [i for i, r in enumerate(rows) if r["on"] > r["off"]])
-        tr.chips(ui, root, state, "size", tr.SIZES, "%d일 간격", draw)
-        tr.chips(ui, root, state, "mode", tr.MODES[:3], "%s", draw)
-        tr.chips(ui, root, state, "mode", tr.MODES[3:], "%s", draw)
+        chips("size", tr.SIZES, "%d일 간격")
+        chips("mode", tr.MODES[:3], "%s")
+        chips("mode", tr.MODES[3:], "%s")
         r = next(r for r in rows if r["size"] == state["size"] and r["mode"] == state["mode"])
         root.add_widget(text("다음 구간 구성 (%d개)" % len(r["next"]), 14, ui["C_GOLD"], bold=True, h=24))
         root.add_widget(wrap("\n".join("%d. %s" % (i, n) for i, n in enumerate(r["next"], 1)) if len(r["next"]) >= 2

@@ -2,7 +2,6 @@
 """실매매 기본 규칙을 재현 기록에 적용한다(봇 main_trading.py 의 기본값)."""
 MAX_ENTRIES = 2
 B8B_LOSS_KRW = 15000
-CHASE_BP = 100.0         # 추격금지: 당일 첫 지수 대비 +1%
 _F = ("m5", "m7", "m11")
 
 def _limit(key, tr):

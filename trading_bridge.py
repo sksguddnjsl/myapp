@@ -1,14 +1,7 @@
 # -*- coding: utf-8 -*-
-"""main_trading.py 의 전략을 주문 없이 과거 표본으로 재현한다(네트워크·증권사 모듈 차단).
-메인화면 장중 전략을 실매매(봇) 재현값으로 바꾸는 build_override 도 여기 있다."""
-import bisect, functools, hashlib, json, logging, os, pickle, sys, threading, types
-import engine, live_rules, strategy_score
-
-LOCK = threading.Lock()          # run_all 은 봇 모듈 값을 바꾸므로 한 번에 하나만
-BOT = {v: k for k, v in strategy_score.BOT_EQ.items()}      # 메인 이름 -> 봇 재현 키
-BOT["pce"] = "pce"
-CHASE = ("2", "1+2")             # 추격금지를 켠 재현이 필요한 전략
-W = 0.5                          # 전일 수급4개 손실일의 지수0.2% 비중
+"""main_trading.py 의 전략을 주문 없이 과거 표본으로 재현한다(네트워크·증권사 모듈 차단)."""
+import bisect, functools, hashlib, json, logging, os, pickle, sys, types
+import engine, live_rules
 
 def _blocked(*a, **k):
     raise RuntimeError("백테스트에서는 주문·통신 차단")
@@ -121,7 +114,7 @@ def load_data(path, progress=None, cache_dir=None):
 
 _day = [None]            # 지금 재현 중인 날짜
 _chase = [False]         # 추격금지: 지수가 당일 첫 값 +1% 이상이면 KODEX200 신규매수 안 함
-CHASE_BP = live_rules.CHASE_BP
+CHASE_BP = 100.0
 
 def _live_fills(m):
     """(v47) 재현 체결을 실매매에 맞춘다. 반환: 원래 함수로 되돌리는 함수.
@@ -327,12 +320,10 @@ def _file_strategies(m, raw_points, points, tss, halts, prev_idx, prev_s15):
             out["s15m"] = m._rb_rec(m._rb_scale(am, m.S15_OPTS_DEFAULT["a_blend_w"]) if on else [])
     return out
 
-def run_all(*a, **k):
-    """_run_all 을 한 번에 하나씩 실행한다."""
-    with LOCK:
-        return _run_all(*a, **k)
+FILE_NAMES = {"pcf": "개인지수", "s15": "수급4개", "s15a": "1개외기", "s15b": "2개반외기", "s15c": "3개반증감", "s15d": "수급4개 4지수1.0%",
+              "s15m": "s15m(혼합 가정)", "amom": "지수0.2%", "amom_a1": "4지수1.0%", "pce": "개반3"}
 
-def _run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
+def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
     """delay=신호 후 체결까지 분, slip=진입·청산 1회당 불리한 호가 수(봇의 3초·1.2/0.5틱 대신).
     반환 {"days", "rows": [dict], "skipped": [전략], "errors": {전략: 사유}}"""
     say = progress or (lambda s: None)
@@ -457,7 +448,7 @@ def _run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
     for key in sorted({k for r in days.values() for k in r}):
         st = m._rb_period_stats(rb, key)
         a = st["all"]
-        rows.append({"key": key, "name": strategy_score.FILE_NAMES.get(key) or BASIC.get(key) or m.SWV_LABELS.get(key) or key, "pnl": a["pnl"],
+        rows.append({"key": key, "name": FILE_NAMES.get(key) or BASIC.get(key) or m.SWV_LABELS.get(key) or key, "pnl": a["pnl"],
                      "trades": a["trades"], "win": a["win_rate"],
                      "up": sum(r[key]["pnl"] for d, r in days.items() if key in r and ups.get(d)),
                      "down": sum(r[key]["pnl"] for d, r in days.items() if key in r and ups.get(d) is False)})
@@ -553,55 +544,3 @@ def detail_res(result, key, name):
     return {"dates": dates, "daily": daily, "summary": {name: summary}, "capital": {name: cap},
             "splits": {name: engine.split_stats(dates, vals, ups)}, "product": {name: agg},
             "months": months, "rebound_buckets": reb}
-
-def build_override(path, want, delay, slip, chase, cache_dir=None, progress=None):
-    """engine.run_backtest(override=...) 입력을 만든다. want = 필요한 전략 키. 반환 {키: {"pnl","tr","turn": {날짜: 값}}} (100만원 기준)."""
-    delay, slip = min(20, max(0, int(delay))), max(0, int(slip))
-    runs = {}
-
-    def get(flag):
-        if flag not in runs:
-            say = (lambda s: progress(("추격금지 " if flag else "") + s)) if progress else None
-            runs[flag] = run_all(path, progress=say, delay=delay, slip=slip, cache_dir=cache_dir, chase=flag)
-        return runs[flag]
-
-    def take(flag, key):
-        r = get(flag)
-        if key in r["errors"] or "s15/amom" in r["errors"] and key != "pce":
-            raise ValueError("봇 재현 실패(%s): %s" % (key, r["errors"].get(key) or r["errors"]["s15/amom"]))
-        k = engine.CAPITAL / r["capital"]
-        out = {"pnl": {}, "tr": {}, "turn": {}}
-        for d in r["market"]:
-            rec = r["recs"].get(d["date"], {}).get(key)
-            if rec is None:
-                continue
-            day = d["date"]
-            w = 0.25 if key == "s15" else 1.0
-            out["pnl"][day] = rec.get("pnl", 0.0) * k
-            out["tr"][day] = [(t[0], t[1], t[2], t[4] * k, w) for t in rec.get("tr", [])]
-            out["turn"][day] = strategy_score.turnover_of(key, [rec])[0]
-        if not out["pnl"]:
-            raise ValueError("봇 재현 결과가 없습니다: %s" % key)
-        return out
-
-    def blend(base, a2):
-        out, prev = {"pnl": {}, "tr": {}, "turn": {}}, None
-        for day in sorted(base["pnl"]):
-            mix = prev is not None and base["pnl"][prev] < 0
-            for f in ("pnl", "turn"):
-                out[f][day] = (1 - W) * base[f][day] + W * a2[f].get(day, 0.0) if mix else base[f][day]
-            out["tr"][day] = base["tr"][day] if not mix else (
-                [(s, i, o, v * (1 - W), w * (1 - W)) for s, i, o, v, w in base["tr"][day]] +
-                [(s, i, o, v * W, w * W) for s, i, o, v, w in a2["tr"].get(day, [])])
-            prev = day
-        return out
-
-    res = {}
-    for key in want:
-        if key in BOT:
-            res[key] = take(bool(chase), BOT[key])
-        elif key == "2":
-            res[key] = take(True, "s15")
-        elif key in ("1", "1+2"):
-            res[key] = blend(take(bool(chase) or key == "1+2", "s15"), take(bool(chase), "amom"))
-    return res
