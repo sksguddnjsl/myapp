@@ -1,0 +1,607 @@
+# -*- coding: utf-8 -*-
+"""main_trading.py 의 전략을 주문 없이 과거 표본으로 재현한다(네트워크·증권사 모듈 차단).
+메인화면 장중 전략을 실매매(봇) 재현값으로 바꾸는 build_override 도 여기 있다."""
+import bisect, functools, hashlib, json, logging, os, pickle, sys, threading, types
+import engine, live_rules, strategy_score
+
+LOCK = threading.Lock()          # run_all 은 봇 모듈 값을 바꾸므로 한 번에 하나만
+BOT = {v: k for k, v in strategy_score.BOT_EQ.items()}      # 메인 이름 -> 봇 재현 키
+BOT["pce"] = "pce"
+CHASE = ("2", "1+2")             # 추격금지를 켠 재현이 필요한 전략
+W = 0.5                          # 전일 수급4개 손실일의 지수0.2% 비중
+
+def _blocked(*a, **k):
+    raise RuntimeError("백테스트에서는 주문·통신 차단")
+
+class _Stub(types.ModuleType):
+    def __getattr__(self, n):
+        if n.startswith("__"):
+            raise AttributeError(n)
+        return type(n, (Exception,), {}) if n.endswith("Error") else _blocked
+
+_mt = None
+def _load():
+    global _mt
+    if _mt is None:
+        names = ("kis_client_v2", "requests")
+        old = {n: sys.modules.get(n) for n in names}
+        sys.modules.update({n: _Stub(n) for n in names})
+        root = logging.getLogger()
+        handlers = list(root.handlers)
+        try:
+            import main_trading
+        finally:
+            # 봇이 붙인 로그 출력은 앱에서 끈다(Kivy 의 stderr 가로채기와 맞물려 느려지거나 반복될 수 있음)
+            for h in [h for h in root.handlers if h not in handlers]:
+                root.removeHandler(h)
+            logging.getLogger("main").disabled = True
+            for n, v in old.items():
+                if v is None: sys.modules.pop(n, None)
+                else: sys.modules[n] = v
+        main_trading.DRY_RUN = True
+        _speed_up(main_trading)
+        _mt = main_trading
+    return _mt
+
+_memo, _say = {}, [None, "", 0]      # 하루치 계산 재사용 / [진행 함수, 날짜 표시, 하위 전략 수]
+
+def _speed_up(m):
+    """계산 결과는 같고, 매 평가 시각마다 같은 1분 격자를 다시 만들던 것만 재사용한다."""
+    secs = functools.lru_cache(maxsize=4096)(m._secs)
+    grid, gap, sub = m._a8_grid, m._g_gap_and_grid, m._rb_sub_hist
+    key_t = lambda p: secs(p["t"])
+
+    def key(points, t):
+        # 표본은 시각순이고 t 이하만 쓰이므로, 그 구간의 처음·끝 표본이 같으면 결과가 같다
+        n = bisect.bisect_right(points, t, key=key_t)
+        return (t, n, id(points[0]), id(points[n - 1]), m.A8_GRID_SKIP_STALE) if n else None
+
+    def fast_grid(points, upto_sec=None):
+        k = key(points, upto_sec) if points and upto_sec is not None else None
+        if k is None:
+            return grid(points, upto_sec)
+        hit = _memo.get(k)
+        if hit is None:
+            hit = _memo[k] = (grid(points, upto_sec), points[0], points[k[1] - 1])
+        return hit[0]
+
+    def fast_gap(points, t_sec, look_min, gap_hold_sec, res):
+        k = key(points, t_sec) if points else None
+        if k is None:
+            return gap(points, t_sec, look_min, gap_hold_sec, res)
+        k2 = k + (look_min, gap_hold_sec)
+        hit = _memo.get(k2)
+        if hit is None:
+            note = {}
+            hit = _memo[k2] = (gap(points, t_sec, look_min, gap_hold_sec, note), note, points[0], points[k[1] - 1])
+        res.update(hit[1])
+        return hit[0]
+
+    def shown_sub(*a, **k):
+        _say[2] += 1
+        if _say[0]:
+            _say[0]("%s · 신호 %d" % (_say[1], _say[2]))
+        return sub(*a, **k)
+
+    m._secs, m._a8_grid, m._g_gap_and_grid, m._rb_sub_hist = secs, fast_grid, fast_gap, shown_sub
+
+_closes = {}
+_etf_close = {}          # (v47) {날짜: {"k200", "inv"}} 15:30 단일가 = 15:25 전량청산 체결가
+
+def load_data(path, progress=None, cache_dir=None):
+    """엑셀(통합_일별자료) 또는 봇의 day 폴더 -> {날짜: [표본]}"""
+    days = {}
+    if os.path.isdir(path):
+        pre = "intraday_similarity_history_"
+        for name in sorted(os.listdir(path)):          # .json 다음 .jsonl(저널)이 덮어씀
+            if not (name.startswith(pre) and name.endswith((".json", ".jsonl"))):
+                continue
+            ds, pts = name[len(pre):].split(".")[0], []
+            with open(os.path.join(path, name), encoding="utf-8") as f:
+                if name.endswith(".json"):
+                    pts = json.load(f).get("points") or []
+                else:
+                    for line in f:
+                        try: p = json.loads(line)
+                        except ValueError: continue
+                        if "t" in p: pts.append(p)
+            if pts: days[ds] = pts
+    else:
+        raw = engine.load_cached(path, cache_dir=cache_dir or os.path.dirname(os.path.abspath(path)), progress=progress)
+        keys = ("prsn", "frgn", "orgn", "idx", "k200", "inv")
+        for ds, c in getattr(raw, "closes", {}).items():      # 상세분석의 지수 종가(engine 과 같은 규칙)
+            if c.get("idx") and ds not in engine.SHIFT_NO_CLOSE:
+                _closes[ds] = c["idx"]
+            if engine.OFFICIAL_CLOSE and c.get("k") and c.get("inv") and ds not in engine.SHIFT_NO_CLOSE:
+                _etf_close[ds] = {"k200": c["k"], "inv": c["inv"]}
+        for ds, rows in raw.items():
+            days[ds] = [dict(zip(keys, r[1:]), t="%02d:%02d:%02d" % (r[0] // 3600, r[0] // 60 % 60, r[0] % 60))
+                        for r in sorted(rows, key=lambda r: r[0])]
+    return days
+
+_day = [None]            # 지금 재현 중인 날짜
+_chase = [False]         # 추격금지: 지수가 당일 첫 값 +1% 이상이면 KODEX200 신규매수 안 함
+CHASE_BP = live_rules.CHASE_BP
+
+def _live_fills(m):
+    """(v47) 재현 체결을 실매매에 맞춘다. 반환: 원래 함수로 되돌리는 함수.
+    - 정지 중 평가를 버리지 않고, 주문은 재개 시각에 체결(main_trading _halt_late_sec 규칙)
+    - 마감 청산 = 15:25 시장가 -> 15:30 종가 단일가 = 공식 종가"""
+    keep = m._rb_in_halt, m._rb_open, m._rb_close
+    spans = {}
+
+    def resume(points, sec):
+        hit = spans.get(id(points))
+        if hit is None or hit[0] is not points or hit[1] != len(points):
+            hit = spans[id(points)] = (points, len(points), m._rb_halt_spans(points))
+        return next((b for a, b in hit[2] if b is not None and a <= sec < b), sec)
+
+    def open_(points, tss, slot, d, mult):
+        at = resume(points, slot)
+        if _chase[0] and d > 0:
+            first = next((p["idx"] for p in points if p.get("idx")), None)
+            now = m._rb_px_at(points, tss, at, "idx")
+            if first and now and (now / first - 1) * 10000 >= CHASE_BP - 1e-9:
+                return None
+        return keep[1](points, tss, at, d, mult)
+
+    def close_(points, tss, pos, slot, final=False):
+        if not final:
+            return keep[2](points, tss, pos, resume(points, slot))
+        tr = keep[2](points, tss, pos, slot, final=True)
+        px = _etf_close.get(_day[0], {}).get("k200" if pos["dir"] > 0 else "inv")
+        if tr and px:
+            tr["pnl"] = pos["qty"] * px * (1 - m.TRADE_FEE_RATE) - pos["cost"]
+        return tr
+
+    m._rb_in_halt, m._rb_open, m._rb_close = (lambda s, sec: False), open_, close_
+
+    def restore():
+        m._rb_in_halt, m._rb_open, m._rb_close = keep
+    return restore
+
+def _turnover(m, points, tss, tr, n):
+    """하루 거래금액 / 기준 금액(n). 비중이 작은 거래는 그만큼만 센다(점수의 비용 여유용)."""
+    if not n:
+        return float(len(tr))
+    total = 0.0
+    for side, t_in, _out, qty, _pnl in tr:
+        px = m._rb_px_at(points, tss, m._secs(t_in + ":00"), "k200" if side == "L" else "inv")
+        total += qty * (px or 0.0) / n
+    return total
+
+def _per_day_basis(m, data, days, cap):
+    """(v47) 날짜별 3주 금액이 다르므로, 매일 같은 금액(cap)을 넣은 손익으로 환산한다."""
+    out = {}
+    for ds, recs in days.items():
+        points, tss = m._rb_prep(data[ds])
+        n = m._rb_ref_notional(points, tss, m._open_shift_sec(ds))
+        k = cap / n if n else 1.0
+        out[ds] = {key: dict(r, pnl=r["pnl"] * k, long=r.get("long", 0) * k, inv=r.get("inv", 0) * k,
+                             turn=_turnover(m, points, tss, r.get("tr", []), n),
+                             tr=[[s, i, o, q, v * k] for s, i, o, q, v in r.get("tr", [])])
+                   for key, r in recs.items()}
+    return out
+
+def _basic(m, key, points, tss, shift):
+    """재현 함수에 없는 장중 전략: 개인/외국인/기관/반전/다수결/조합/유사도/지수모멘텀/S5U"""
+    step = 60 if key in ("idx_momentum", "s5u") else m.INTRADAY_CHECK_INTERVAL_SEC
+    t, last, cur, prev, hist, seen = m._secs("09:30:00") + shift, m._secs("15:19:00"), 0, None, [], 0
+    low, high, state = None, None, {}
+    fields = {"personal": ("prsn", 1), "personal_rev": ("prsn", -1), "foreign": ("frgn", 1), "institution": ("orgn", 1)}
+    while t <= last:
+        while seen < len(tss) and tss[seen] <= t:
+            seen += 1
+        if not seen:
+            t += step; continue
+        p, new = points[seen - 1], cur
+        if key == "idx_momentum":
+            x = p.get("idx")
+            if x:
+                low = x if low is None else min(low, x)
+                if not cur:
+                    if x >= low * (1 + m.IDX_MOMENTUM_ENTRY_PCT_DEFAULT / 100): new, high = -1, x
+                else:
+                    high = max(high, x)
+                    if x <= high * (1 - m.IDX_MOMENTUM_EXIT_PCT_DEFAULT / 100): new = 0
+        elif key == "s5u":
+            x = p.get("idx")
+            if x:
+                out = m._s5u_eval(x, {}, state, cur, t)
+                state = out
+                if out["act"] == "enter": new = out["d"]
+                elif out["act"] == "exit": new = 0
+        else:
+            if prev is not None:
+                sg = {}
+                for k, (f, s) in fields.items():
+                    if p.get(f) is not None and prev.get(f) is not None:
+                        v = (p[f] - prev[f]) * s
+                        sg[k] = (v > 0) - (v < 0)
+                d = 0
+                if key in fields:
+                    d = sg.get(key, 0)
+                elif key == "consensus":
+                    tot = [sg.get(k, 0) for k in m.VOTER_KEYS]
+                    d = 1 if tot.count(1) >= 2 else -1 if tot.count(-1) >= 2 else 0
+                elif key == "pair":
+                    a, b = (sg.get(k, 0) for k in m.PAIR_KEYS_DEFAULT)
+                    d = a if a == b else 0
+                elif key == "similarity":
+                    top = m._select_similarity_top_key(m._compute_investor_similarity(points[:seen]))
+                    d = sg.get(top, 0)
+                new = d or cur
+            prev = p
+        if new != cur:
+            hist.append((t, new, 1.0)); cur = new
+        t += step
+    return hist
+
+BASIC = {"personal": "개인", "personal_rev": "개인반전", "foreign": "외국인", "institution": "기관",
+         "consensus": "다수결", "pair": "2개 조합", "similarity": "유사도 최고", "idx_momentum": "지수 모멘텀", "s5u": "S5U"}
+
+def _s15_hist(m, leg, bd, halts, points, tss):
+    """수급4개 레그 1개의 하루 방향 변경 목록(strategy15.py 규칙, 최소보유·손절 포함)."""
+    S, spec = m.S15, m.S15.LEG_SPECS[leg]
+    pos, entry_t, entry_px, realized, hist = 0, None, None, 0.0, []
+    fill_sec = 0
+    slots = {(x - 9 * 3600) // 60 - bd["t0"] for x in m._s15_slots(bd["t0"])}
+    spans = m._rb_halt_spans(points)
+    for t in range(bd["n"]):
+        sec = 9 * 3600 + (bd["t0"] + t) * 60
+        if sec > m.S15_LAST_EVAL_SEC:
+            break
+        if m._rb_in_halt(halts, sec):
+            continue
+        halted = any(a <= sec < (b if b is not None else 10 ** 9) for a, b in spans)
+        # (v47) 손절 판정은 체결 뒤, 정지 구간 밖에서만
+        if pos and spec["loss_bp"] and sec > fill_sec and not halted:
+            px = m._s15_px(bd, pos, t)
+            if S.loss_hit(entry_px, px, realized, spec["loss_bp"]):
+                hist.append((sec, 0, 1.0))             # 손절 -> 당일 중단
+                break
+        if t not in slots:
+            continue
+        tgt = S.leg_signal(leg, bd["g"], t)["tgt"]
+        if _chase[0]:
+            tgt = m._s15_chase_adjust(tgt, pos, bd["g"]["x"], t, CHASE_BP)
+        if tgt is None or not S.allowed_change(pos, tgt, t, entry_t, spec["min_hold"]):
+            continue
+        new_px = m._s15_px(bd, tgt, t) if tgt else None
+        if tgt and not new_px:
+            continue
+        if pos:
+            old = m._s15_px(bd, pos, t)
+            if old:
+                realized += old / entry_px - 1 - m.S15_COST_FRAC
+        if tgt:                                         # (v47) 실매매처럼 손절 기준가 = 체결가
+            fill = m._rb_open(points, tss, sec, tgt, 1.0)
+            if fill:
+                new_px = fill["px"]
+            fill_sec = max([sec + m.RB_DELAY_SEC] + [b for a, b in spans if b is not None and a <= sec < b])
+        pos, entry_t, entry_px = tgt, t, new_px
+        if tgt:
+            realized -= m.S15_COST_FRAC
+        hist.append((sec, tgt, 1.0))
+    return hist
+
+def _amom_hist(m, bd, halts, prev_idx, params=None):
+    """A 모멘텀 전환(strategy_amom.py, params 없으면 봇 기본값 A2)."""
+    p, cur, base, hist, held = params or m.AMOM_PARAMS_DEFAULT, 0, None, [], 0
+    pc = prev_idx or bd["g"]["x"][0]
+    for mm in m.AM.check_minutes(bd["t0"], p["t0"], p["interval"]):
+        sec, i = 9 * 3600 + mm * 60, mm - bd["t0"]
+        if sec > m.AMOM_LAST_EVAL_SEC or i >= bd["n"]:
+            break
+        if base is None:
+            base = bd["k"][i]
+            if not base:
+                break
+        if m._rb_in_halt(halts, sec):
+            continue
+        tgt = m.AM.target_at(bd["k"][i], base, bd["g"]["x"][i], pc, cur, p["k"], p["idx_filter"])
+        if tgt is None:
+            continue
+        cur = tgt                                   # 신호 방향(못 산 경우에도 유지)
+        act = m._s15_chase_adjust(tgt, held, bd["g"]["x"], i, CHASE_BP) if _chase[0] else tgt
+        if act != held:
+            hist.append((sec, act, 1.0))
+            held = act
+    return hist
+
+def _file_strategies(m, raw_points, points, tss, halts, prev_idx, prev_s15):
+    """strategy15.py·strategy_amom.py 전략의 하루 기록."""
+    out = {}
+    bd = m._s15_build(raw_points, 15 * 3600 + 30 * 60) if m.S15_AVAILABLE else None
+    trades = lambda h: m._rb_run_changes(points, tss, halts, h)
+    if bd:
+        legs = {k: trades(_s15_hist(m, k, bd, halts, points, tss)) for k in m.S15.LEG_KEYS}
+        for k, tr in legs.items():
+            out[k] = m._rb_rec(tr)
+        out["s15"] = m._rb_rec([t for tr in legs.values() for t in m._rb_scale(tr, m.S15_LEG_WEIGHT)])
+        if m.AM_AVAILABLE:
+            am = trades(_amom_hist(m, bd, halts, prev_idx))
+            out["amom"] = m._rb_rec(am)
+            out["amom_a1"] = m._rb_rec(trades(_amom_hist(m, bd, halts, prev_idx, m.AM.A1_PARAMS)))
+            on = prev_s15 is not None and prev_s15 < 0       # 전일 수급4개 손실일에만 A2 혼합
+            out["s15m"] = m._rb_rec(m._rb_scale(am, m.S15_OPTS_DEFAULT["a_blend_w"]) if on else [])
+    return out
+
+def run_all(*a, **k):
+    """_run_all 을 한 번에 하나씩 실행한다."""
+    with LOCK:
+        return _run_all(*a, **k)
+
+def _run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
+    """delay=신호 후 체결까지 분, slip=진입·청산 1회당 불리한 호가 수(봇의 3초·1.2/0.5틱 대신).
+    반환 {"days", "rows": [dict], "skipped": [전략], "errors": {전략: 사유}}"""
+    say = progress or (lambda s: None)
+    _closes.clear()
+    _etf_close.clear()
+    m, data = _load(), load_data(path, progress, cache_dir)
+    dates = sorted(d for d in data if d >= m.RB_DATA_START)
+    if not dates:
+        raise ValueError("재현할 날짜가 없습니다: %s" % path)
+    docs = lambda d: {"date": d, "points": list(data.get(d, []))}
+    keep = m._load_similarity_history, m._a8_prior_days, m.RB_DELAY_SEC, m.RB_ADVERSE_TICKS
+    m.RB_DELAY_SEC, m.RB_ADVERSE_TICKS = delay * 60, {"kospi200": slip, "inverse": slip}
+    m._load_similarity_history = docs
+    m._a8_prior_days = lambda today: [d for d in dates if d < today]
+    restore = _live_fills(m)
+    _chase[0] = bool(chase)
+    days, mkt, sel, errors, used = {}, {}, {}, {}, 0
+    prev_s15, order = None, sorted(data)
+    extra = [k for k in m.V_VARIANTS if not k.startswith("sw") and k != "cb3"]
+    # 날짜별 결과 저장: 중간에 끊겨도 이어서, 다음 실행은 새 날짜만 계산(코드나 앞 날짜가 바뀌면 다시 계산)
+    here = os.path.dirname(os.path.abspath(__file__))
+    # pickle 은 읽을 때 코드를 실행할 수 있어 자료 폴더(공용)가 아닌 앱 전용 폴더에만 둔다
+    cache_path = os.path.join(cache_dir or here, os.path.basename(os.path.abspath(path)) + ".d%ds%d%s.trading_cache.pkl" % (delay, slip, "c" if chase else ""))
+    try:
+        with open(cache_path, "rb") as f:
+            cache = pickle.load(f)
+    except Exception:
+        cache = {}
+    chain = hashlib.md5()
+    for n in ("trading_bridge.py", "live_rules.py", "main_trading.py", "strategy15.py", "strategy_amom.py"):
+        for fn in (n, n + "c"):              # APK 에는 .py 대신 .pyc 만 들어간다
+            try:
+                with open(os.path.join(here, fn), "rb") as f:
+                    chain.update(f.read())
+                break
+            except OSError:
+                pass
+    for d in order:
+        if d < m.RB_DATA_START:
+            chain.update(repr(data[d]).encode())
+    try:
+        for i, ds in enumerate(dates):
+            say("매매전략 재현 %d/%d (%s)" % (i + 1, len(dates), ds))
+            chain.update((ds + repr(data[ds]) + repr(_etf_close.get(ds))).encode())
+            _day[0] = ds
+            hit = cache.get(ds)
+            if hit and hit[0] == chain.hexdigest():
+                _, days[ds], mkt[ds], cb, prev_s15, err = hit
+                if cb: sel[ds] = cb
+                errors.update(err); used += 1
+                continue
+            day_err = {}
+            _memo.clear()
+            _say[:] = [say, "매매전략 재현 %d/%d (%s)" % (i + 1, len(dates), ds), 0]
+            out = m._rb_replay_day(ds, (days, mkt, sel))
+            if not out:
+                continue
+            used += 1
+            recs = out["recs"]
+            points, tss = m._rb_prep(data[ds])
+            shift, halts = m._open_shift_sec(ds), m._rb_halt_spans(points)
+            for key in extra + list(BASIC):
+                if key in recs:
+                    continue
+                try:
+                    hist = (_basic(m, key, points, tss, shift) if key in BASIC
+                            else m._rb_sub_hist(key, points, tss, shift, ds, halts))
+                    recs[key] = m._rb_rec(m._rb_run_changes(points, tss, halts, hist, m.V_VARIANTS.get(key)))
+                except Exception as e:
+                    day_err[key] = str(e)
+            for key in ("m5", "m7", "m11"):
+                try:
+                    h = m._rb_sub_hist(key, points, tss, shift, ds, halts)
+                    recs[key] = live_rules.split(m, key, points, tss, halts, h, m.V_VARIANTS[key],
+                                                 m._rb_ref_notional(points, tss, shift))
+                except Exception as e:
+                    day_err[key] = str(e)
+            try:
+                j = order.index(ds)
+                prev_idx = next((p["idx"] for p in reversed(data[order[j - 1]]) if p.get("idx")), None) if j else None
+                recs.update(_file_strategies(m, data[ds], points, tss, halts, prev_idx, prev_s15))
+                if "s15a" in recs:
+                    prev_s15 = sum(recs[k]["pnl"] for k in m.S15.LEG_KEYS)
+            except Exception as e:
+                day_err["s15/amom"] = str(e)
+            days[ds], mkt[ds] = recs, out["mkt"]
+            if out.get("cb3sel"):
+                sel[ds] = out["cb3sel"]
+            errors.update(day_err)
+            cache[ds] = (chain.hexdigest(), recs, out["mkt"], out.get("cb3sel"), prev_s15, day_err)
+            try:
+                with open(cache_path + ".tmp", "wb") as f:
+                    pickle.dump(cache, f)
+                os.replace(cache_path + ".tmp", cache_path)
+            except OSError:
+                pass
+    finally:
+        m._load_similarity_history, m._a8_prior_days, m.RB_DELAY_SEC, m.RB_ADVERSE_TICKS = keep
+        _memo.clear()
+        _say[0] = None
+        _day[0] = None
+        _chase[0] = False
+        restore()
+    for k in _no_x_data(m, data):          # X 자료가 없는 전략은 중립 처리된 값이라 순위에서 뺀다
+        for r in days.values():
+            r.pop(k, None)
+    bad = set(errors)               # 일부 날짜라도 오류가 난 전략은 그날 0원이 되므로 순위에서 뺀다
+    if "s15/amom" in bad:
+        bad |= set(m.S15.LEG_KEYS) | {"s15", "s15m", "amom", "amom_a1"}
+    elif bad & set(m.S15.LEG_KEYS):
+        bad.add("s15")
+    for r in days.values():
+        for k in bad:
+            r.pop(k, None)
+    live_rules.apply(days)          # 저장분(cache)에는 적용 전 값을 둔다
+    cap = _capital(m, data, days)
+    days = _per_day_basis(m, data, days, cap)
+    rb = {"days": days, "mkt": mkt}
+    market = _market(data, days)
+    ups = {d["date"]: d["up"] for d in market}       # 상승·하락일 = 지수 종가 vs 전일 종가(상세분석과 같은 기준)
+    rows = []
+    for key in sorted({k for r in days.values() for k in r}):
+        st = m._rb_period_stats(rb, key)
+        a = st["all"]
+        rows.append({"key": key, "name": strategy_score.FILE_NAMES.get(key) or BASIC.get(key) or m.SWV_LABELS.get(key) or key, "pnl": a["pnl"],
+                     "trades": a["trades"], "win": a["win_rate"],
+                     "up": sum(r[key]["pnl"] for d, r in days.items() if key in r and ups.get(d)),
+                     "down": sum(r[key]["pnl"] for d, r in days.items() if key in r and ups.get(d) is False)})
+    rows.sort(key=lambda r: -r["pnl"])
+    want = set(m.ALL_LEDGER_KEYS) | set(m.V_VARIANTS)
+    have = {r["key"] for r in rows} | {"similarity_top", "xadd", "swpre"}
+    have |= {"similarity"} if "similarity" in have else set()
+    return {"delay": delay, "slip": slip, "days": used, "rows": rows, "skipped": sorted(want - have), "errors": errors,
+            "recs": days, "market": market, "capital": cap, "chase": bool(chase), "px": _minute_px(m, data, days)}
+
+def _minute_px(m, data, days):
+    """합의매매 계산용 {날짜: (초, KODEX200, 인버스, 지수, 공식종가)}. 빈 값은 직전 값."""
+    out = {}
+    for ds in days:
+        points, tss = m._rb_prep(data[ds])
+        cols = []
+        for f in ("k200", "inv", "idx"):
+            col, last = [], None
+            for p in points:
+                last = p.get(f) or last
+                col.append(last)
+            cols.append(col)
+        c = _etf_close.get(ds, {})
+        out[ds] = (tss, cols[0], cols[1], cols[2], {"L": c.get("k200"), "I": c.get("inv")})
+    return out
+
+def _no_x_data(m, data):
+    have = {f for pts in data.values() for p in pts for f, v in p.items() if v is not None}
+    need = lambda k: "k200_a1" if k == "spread" else k
+    out = [k for k, v in m.V_VARIANTS.items()
+           if any(i != "rngpos" and need(i) not in have for i, _ in (v.get("xf") or {}).get("items", ()))]
+    return out + (["xfpa"] if m.RB_XF_PA["col"] not in have else [])
+
+def _market(data, days):
+    """날짜별 지수 종가·등락·반등율(engine 과 같은 식)."""
+    out, prev = [], None
+    for ds in sorted(data):
+        idx = [p["idx"] for p in data[ds] if p.get("idx")]
+        if not idx:
+            continue
+        close = _closes.get(ds) or idx[-1]
+        base = prev or idx[0]
+        prev = close
+        if ds in days:
+            out.append({"date": ds, "close": close, "prev_close": base, "chg": close / base - 1,
+                        "up": close > base, "rebound": close / min(idx) - 1})
+    return out
+
+def _capital(m, data, days):
+    """수익률의 기준 금액: KODEX200 3주(당일 09:50 가격)의 평균."""
+    a = []
+    for ds in days:
+        points, tss = m._rb_prep(data[ds])
+        v = m._rb_ref_notional(points, tss, m._open_shift_sec(ds))
+        if v:
+            a.append(v)
+    return sum(a) / len(a) if a else float(engine.CAPITAL)
+
+def detail_res(result, key, name):
+    """선택한 전략 하나를 상세분석 화면이 읽는 engine 결과 형식으로 만든다."""
+    mk, cap = result["market"], result["capital"]
+    dates = [d["date"] for d in mk]
+    recs = [result["recs"].get(d, {}).get(key) or {} for d in dates]
+    vals = [r.get("pnl", 0.0) for r in recs]
+    ups = [d["up"] for d in mk]
+    summary = engine.summarize(vals, sum(r.get("trades", 0) for r in recs))
+    summary["ret"] = summary["total"] / cap * 100
+    agg = {"L": [0.0, 0.0, 0.0, 0, 0], "I": [0.0, 0.0, 0.0, 0, 0]}      # 전체, 상승, 하락, 거래수, 승
+    for up, r in zip(ups, recs):
+        for side, _in, _out, _qty, pnl in r.get("tr", []):
+            a = agg[side]
+            a[0] += pnl
+            a[1 if up else 2] += pnl
+            a[3] += 1
+            a[4] += pnl > 0
+    months, prev = [], mk[0]["prev_close"] if mk else None
+    for month in sorted({d[:7] for d in dates}):
+        ix = [i for i, d in enumerate(dates) if d.startswith(month)]
+        close = mk[ix[-1]]["close"]
+        months.append({"month": month, "days": len(ix), "chg": (close / prev - 1) * 100,
+                       "vals": {name: sum(vals[i] for i in ix)}})
+        prev = close
+    daily, cum = [], 0.0
+    for d, v in zip(mk, vals):
+        cum += v
+        daily.append({"date": d["date"], "chg": d["chg"] * 100, "rebound": d["rebound"] * 100,
+                      "up": d["up"], "close": d["close"], "vals": {name: v}, "cum": {name: cum}})
+    reb = []
+    for label, lo, hi in (("0.5% 미만", -9, 0.005), ("0.5~1.5%", 0.005, 0.015), ("1.5% 이상", 0.015, 9)):
+        ix = [i for i, d in enumerate(mk) if lo <= d["rebound"] < hi]
+        reb.append({"name": label, "days": len(ix),
+                    "avg": {name: sum(vals[i] for i in ix) / len(ix) if ix else 0.0}})
+    return {"dates": dates, "daily": daily, "summary": {name: summary}, "capital": {name: cap},
+            "splits": {name: engine.split_stats(dates, vals, ups)}, "product": {name: agg},
+            "months": months, "rebound_buckets": reb}
+
+def build_override(path, want, delay, slip, chase, cache_dir=None, progress=None):
+    """engine.run_backtest(override=...) 입력을 만든다. want = 필요한 전략 키. 반환 {키: {"pnl","tr","turn": {날짜: 값}}} (100만원 기준)."""
+    delay, slip = min(20, max(0, int(delay))), max(0, int(slip))
+    runs = {}
+
+    def get(flag):
+        if flag not in runs:
+            say = (lambda s: progress(("추격금지 " if flag else "") + s)) if progress else None
+            runs[flag] = run_all(path, progress=say, delay=delay, slip=slip, cache_dir=cache_dir, chase=flag)
+        return runs[flag]
+
+    def take(flag, key):
+        r = get(flag)
+        if key in r["errors"] or "s15/amom" in r["errors"] and key != "pce":
+            raise ValueError("봇 재현 실패(%s): %s" % (key, r["errors"].get(key) or r["errors"]["s15/amom"]))
+        k = engine.CAPITAL / r["capital"]
+        out = {"pnl": {}, "tr": {}, "turn": {}}
+        for d in r["market"]:
+            rec = r["recs"].get(d["date"], {}).get(key)
+            if rec is None:
+                continue
+            day = d["date"]
+            w = 0.25 if key == "s15" else 1.0
+            out["pnl"][day] = rec.get("pnl", 0.0) * k
+            out["tr"][day] = [(t[0], t[1], t[2], t[4] * k, w) for t in rec.get("tr", [])]
+            out["turn"][day] = strategy_score.turnover_of(key, [rec])[0]
+        if not out["pnl"]:
+            raise ValueError("봇 재현 결과가 없습니다: %s" % key)
+        return out
+
+    def blend(base, a2):
+        out, prev = {"pnl": {}, "tr": {}, "turn": {}}, None
+        for day in sorted(base["pnl"]):
+            mix = prev is not None and base["pnl"][prev] < 0
+            for f in ("pnl", "turn"):
+                out[f][day] = (1 - W) * base[f][day] + W * a2[f].get(day, 0.0) if mix else base[f][day]
+            out["tr"][day] = base["tr"][day] if not mix else (
+                [(s, i, o, v * (1 - W), w * (1 - W)) for s, i, o, v, w in base["tr"][day]] +
+                [(s, i, o, v * W, w * W) for s, i, o, v, w in a2["tr"].get(day, [])])
+            prev = day
+        return out
+
+    res = {}
+    for key in want:
+        if key in BOT:
+            res[key] = take(bool(chase), BOT[key])
+        elif key == "2":
+            res[key] = take(True, "s15")
+        elif key in ("1", "1+2"):
+            res[key] = blend(take(bool(chase) or key == "1+2", "s15"), take(bool(chase), "amom"))
+    return res

@@ -1,0 +1,19 @@
+[app]
+title = 엑셀 백테스트
+package.name = btapp
+package.domain = org.quant
+source.dir = .
+source.include_exts = py,ttf
+version = 1.1
+requirements = python3,kivy==2.3.0,openpyxl,et_xmlfile
+orientation = portrait
+fullscreen = 0
+android.permissions = READ_EXTERNAL_STORAGE
+android.api = 33
+android.minapi = 26
+android.archs = arm64-v8a
+android.accept_sdk_license = True
+
+[buildozer]
+log_level = 2
+warn_on_root = 1
