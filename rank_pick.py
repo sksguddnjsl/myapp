@@ -166,10 +166,10 @@ def build(app, ui):
         from kivy.clock import Clock
         from kivy.uix.popup import Popup
         res, amount = app.trade_res, app.trade_amount
-        popup = Popup(title="레포트 작성 중", content=wrap("조합 전수탐색까지 계산합니다. 몇 분 걸릴 수 있습니다.", 13, (1, 1, 1, 1)),
+        popup = Popup(title="레포트 작성 중", content=wrap("통계 검정과 필터 검증까지 계산합니다. 몇 분 걸릴 수 있습니다.", 13, (1, 1, 1, 1)),
                       size_hint=(0.9, 0.3), auto_dismiss=False)
         popup.open()
-        name = "KOSPI200_구성전략_분석보고서_%s.docx" % datetime.now().strftime("%Y%m%d_%H%M")
+        name = "전략_랭킹_점검_레포트_%s.docx" % datetime.now().strftime("%Y-%m-%d_%H%M")
         temp = os.path.join(app.user_data_dir, "report.docx")
 
         def finish(err):
@@ -186,7 +186,7 @@ def build(app, ui):
         def work():
             err = None
             try:
-                import report_docx, detail_export, unified
+                import report_docx, report_rank, unified
                 other = None
                 try:
                     other = unified.run_all(res["path"], delay=res["delay"], slip=res["slip"],
@@ -194,11 +194,12 @@ def build(app, ui):
                 except Exception:
                     traceback.print_exc()
                 dates = [d["date"] for d in data["market"]]
-                cond = ("%s ~ %s (%d거래일) · 구성당 원금 %d만원(명목) · 지연 %s분 · 슬리피지 %s틱 · 수수료 %s · 추격금지 %s · 손익: %s · 상승·하락 구분: 시가 대비 종가" % (
-                    dates[0], dates[-1][5:], len(dates), amount // 10000, res.get("delay", "-"), res.get("slip", "-"),
-                    report_docx.FEE_TEXT, "적용" if res.get("chase") else "미적용", res.get("source", "-")))
-                report_docx.make(temp, a, dict(data, rows=data["rows"] + data.get("night_rows", [])), res.get("px") or {}, amount, cond, k,
-                                 extra=lambda doc: detail_export.append(doc, data, res, other, amount, k))
+                cond = "%s ~ %s (%d거래일) · 지연 %s분 · 슬리피지 %s틱 · 수수료 %s · 손익: %s" % (
+                    dates[0], dates[-1][5:], len(dates), res.get("delay", "-"), res.get("slip", "-"),
+                    report_docx.FEE_TEXT, res.get("source", "-"))
+                full = dict(data, rows=data["rows"] + data.get("night_rows", []), chase=bool(res.get("chase")))
+                report_rank.make(temp, full, other, res.get("px") or {}, amount, cond,
+                                 src_path=res.get("path"), cache_dir=app.user_data_dir)
             except BaseException as e:
                 traceback.print_exc()
                 err = "%s: %s" % (type(e).__name__, e)
