@@ -72,12 +72,12 @@ if platform not in ("android", "ios"):
     from kivy.core.window import Window
     Window.size = (430, 860)
 
-OPTIONS = ["B", "B-1", "B-2", "B-3", "A1", "A2", "D", "1", "pce", "최적", "최적1", "최적2"]
+OPTIONS = ["B", "B-1", "B-2", "B-3", "A1", "A2", "D", "규칙1", "규칙2", "1", "pce", "최적", "최적1", "최적2"]
 BEST_POOL = ["B", "B-1", "B-2", "B-3", "1", "A1", "A2", "D", "pce"]      # 최적을 이룰 수 있는 전략
 POOL = [k for k in engine.AUTO_POOL if k in BEST_POOL]          # 자동 탐색 후보
 MAIN_ROWS = ("1", "D")          # 전체전략에 따로 넣는 메인 전략(나머지는 봇 항목과 같음)
-NIGHT = ("D2", "D2x1", "규칙1", "규칙2")          # 종외기30(D)의 상세분석 옵션 값(목록에는 없음)
-DEFAULT_ON = ("B", "B-1", "B-2", "B-3", "A1", "A2", "D")      # 처음부터 켜 두는 전략
+NIGHT = ("D2", "D2x1", "규칙1", "규칙2")          # 종가외기30(D)의 상세분석 옵션 값(목록에는 없음)
+DEFAULT_ON = ("B", "B-1", "B-2", "B-3", "A1", "A2", "D", "규칙1", "규칙2")      # 처음부터 켜 두는 전략
 SLOT_NAMES = ("최적",) + engine.SLOTS
 # 랭킹(전체전략) 키 -> 같은 규칙의 메인화면 칩
 MAIN_EQ = {"s15": "B", "s15a": "B-1", "s15b": "B-2", "s15c": "B-3", "s15d": "A1", "amom": "A2", "amom_a1": "A1"}
@@ -2066,7 +2066,7 @@ class BacktestApp(App):
         return os.path.join(self.user_data_dir, "night_opt.json")
 
     def _saved_night(self):
-        """저장한 종외기30 옵션 (rule, skip, full). 없거나 잘못된 값이면 기본값."""
+        """저장한 종가외기30 옵션 (rule, skip, full). 없거나 잘못된 값이면 기본값."""
         try:
             with open(self._night_file(), encoding="utf-8") as f:
                 rule, skip, full = json.load(f)
@@ -2081,13 +2081,13 @@ class BacktestApp(App):
         try:
             with open(self._night_file(), "w", encoding="utf-8") as f:
                 json.dump(opt, f)
-            self._notice("설정을 저장했습니다. 종외기30 상세분석을 열면 적용됩니다.")
+            self._notice("설정을 저장했습니다. 종가외기30 상세분석을 열면 적용됩니다.")
         except Exception as e:
             traceback.print_exc()
             self._notice("설정 저장 실패: %s" % e)
 
     def _fill_night(self, name, rule=0, skip=False, full=False):
-        """종외기30 상세분석. rule 0=둘 다, 1=외기만, 2=30분만. skip=충돌 시 매수금지, full=단독 신호 전액."""
+        """종가외기30 상세분석. rule 0=둘 다, 1=외기만, 2=30분만. skip=충돌 시 매수금지, full=단독 신호 전액."""
         import trading_bridge
         key = "M:" + (("D", "규칙1", "규칙2")[rule] if rule else "D2x1" if full else "D2" if skip else "D")
         card = _column(spacing=6, padding=dp(14))
