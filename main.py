@@ -58,9 +58,9 @@ from kivy.uix.textinput import TextInput
 from kivy.utils import escape_markup, platform
 
 import engine
-import unified
-import live_rules
-import strategy_score
+import analysis as unified
+import trading_bridge as live_rules
+import ranking as strategy_score
 
 FONT = os.path.join(HERE, "NanumGothic.ttf")
 if os.path.exists(FONT):                      # 기본 폰트(Roboto)에는 한글이 없어서 교체
@@ -978,7 +978,7 @@ def combo_data(data, keys, amount, capital):
 
 def detail_report(data, amount):
     """상세분석 화면의 자료: 시장, 전략별 설명·설정·옵션 최적화·월별 성과·거래 내역(숨긴 전략 포함)."""
-    import trading_opt
+    import analysis as trading_opt
     k = amount / data["capital"]
     num = lambda v: "%.0f" % (v * k)
     out = ["=== 전략 상세자료 (%s원 기준) ===" % "{:,}".format(amount), "", "[시장]", "날짜\t구분\t지수등락\t장중반등"]
@@ -1043,7 +1043,7 @@ def compare_report(main, trade, amount):
         for r in res["rows"] + res.get("hidden_rows", []):
             v = [(res["recs"].get(d["date"], {}).get(r["key"]) or {}).get("pnl", 0.0) * k for d in res["market"]]
             table.setdefault(("전체전략", r["name"]), {})[tag] = (sum(v), engine.mdd(v))
-    out = ["구분\t전략\tON 총손익\tON MDD\tOFF 총손익\tOFF MDD\t총손익 차이(ON-OFF)"]
+    out = ["구분\t전략\t추격ON 총손익\t추격ON MDD\t추격OFF 총손익\t추격OFF MDD\t총손익 차이(ON-OFF)"]
     for (group, name), got in table.items():
         cells = [("%.0f" % x) for tag in ("ON", "OFF") for x in got.get(tag, ())] if len(got) == 2 else \
                 [("%.0f" % got[tag][i]) if tag in got else "-" for tag in ("ON", "OFF") for i in (0, 1)]
@@ -1327,6 +1327,13 @@ class BacktestApp(App):
         root.add_widget(mgrid)
         self.auto_box = _column(spacing=6)            # 선택한 기준의 5위 구성이 여기(선택지 아래)에 표시됨
         root.add_widget(self.auto_box)
+        on = self._load_opt_apply()
+        self.opt_chip = Chip("opt", on=on, title="매매옵션 적용 " + ("ON" if on else "OFF"), size_hint_y=None, height=dp(44))
+        self.opt_chip.bind(state=self._save_opt_apply)
+        root.add_widget(self.opt_chip)
+        self.unfreeze_btn = _btn("채택 고정 해제", C_BTN, radius=10, size_hint_y=None, height=dp(36))
+        self.unfreeze_btn.bind(on_release=self._clear_frozen)
+        root.add_widget(self.unfreeze_btn)
 
         self.run_btn = RunButton(text="실행", bold=True, font_size=sp(14), size_hint_x=1.0)
         self.run_btn.bind(on_release=self.on_run)
@@ -1414,10 +1421,10 @@ class BacktestApp(App):
         sm.add_widget(self._build_detail_screen())
         sm.add_widget(self._build_trade_detail_screen())
         sm.add_widget(self._build_trading_screen())
-        import trading_rank
-        sm.add_widget(trading_rank.build(self, globals()))
-        import rank_pick
-        sm.add_widget(rank_pick.build(self, globals()))
+        import ranking as trading_rank
+        sm.add_widget(trading_rank.keep_build(self, globals()))
+        import ranking as rank_pick
+        sm.add_widget(rank_pick.pick_build(self, globals()))
         Window.bind(on_keyboard=self._on_key)
 
         frame = BoxLayout(orientation="vertical")
@@ -1501,6 +1508,8 @@ class BacktestApp(App):
         root.add_widget(self.trade_body)
         self.trade_run = RunButton(text="실행", bold=True, font_size=sp(14))   # 하단 바에 배치
         self.trade_run.bind(on_release=self._run_trading)
+        for b in (self.run_btn, self.trade_run):
+            b.bind(disabled=self._lock_opt)
         scr.add_widget(scroll)
         self._render_trading()
         return scr
@@ -1714,7 +1723,7 @@ class BacktestApp(App):
         self.trade_body.add_widget(self._rank_card(k))
         if not res:
             return
-        self.trade_msg.text = "%d일 · %d개 · %s원 · 지연 %d분 · %d틱" % (
+        self.trade_msg.text = "%d일 · %d개 · %s원 · 지연 %d분 · %d틱 · 매매옵션 미적용 기준" % (
             res["days"], len(listed_rows(res["rows"])), "{:,}".format(self.trade_amount), res["delay"], res["slip"])
         data = self._trade_data()
         self.shown_rows = listed_rows(data["rows"])
@@ -1854,7 +1863,7 @@ class BacktestApp(App):
             self.trade_res["delay"], self.trade_res["slip"])
         if any(x.startswith("M:") for x in keys):
             note += "\n메인 전략은 날짜별 손익만 합칩니다. 거래 수·상품별 손익·거래 내역에서는 빠집니다."
-        import trading_opt
+        import analysis as trading_opt
         for x in keys:
             body.add_widget(_wrap("[설정 · %s]\n%s" % (info[x]["name"], trading_opt.settings(x)), 11, C_TEXT))
         box = _column(spacing=10)
@@ -1925,9 +1934,12 @@ class BacktestApp(App):
             self.sm.current = "tdetail"
             return
         try:
-            import trading_opt
+            import analysis as trading_opt
             best = trading_opt.optimize(self.trade_res, row["key"])
-            self._fill_trade(row["key"], row["name"], best, False, self._saved_opts().get(row["key"]))     # 항상 실매매 기본으로 열고, 최적값은 버튼으로만 적용
+            import analysis as option_gate
+            adopted = (option_gate.resolve(self.trade_full, row["key"], self._saved_opts().get(row["key"]), self._load_frozen())[0]
+                       if self.opt_chip.active else trading_opt.DEFAULT)
+            self._fill_trade(row["key"], row["name"], best, False, adopted)     # ON 일 때만 저장·채택 옵션
         except Exception as e:
             traceback.print_exc()
             self.trade_msg.text = "상세분석 실패: %s: %s" % (type(e).__name__, e)
@@ -1937,12 +1949,66 @@ class BacktestApp(App):
         self.sm.transition.direction = "left"
         self.sm.current = "tdetail"
 
+    def _load_opt_apply(self):
+        try:
+            with open(os.path.join(self.user_data_dir, "opt_apply.json"), encoding="utf-8") as f:
+                return json.load(f) is True
+        except Exception:
+            return False                    # 기본 OFF
+
+    def _save_opt_apply(self, chip, _state):
+        chip.text = "매매옵션 적용 " + ("ON" if chip.active else "OFF")
+        try:
+            with open(os.path.join(self.user_data_dir, "opt_apply.json"), "w", encoding="utf-8") as f:
+                json.dump(chip.active, f)
+        except Exception:
+            traceback.print_exc()
+        self._sync_chase()
+        if self.trade_res:                  # 이전 설정의 결과가 섞이지 않게 비운다
+            self.trade_res = self.trade_full = self.trade_combo = None
+            self.trade_sel = set()
+            self._render_trading()
+            _set_badge(self.trade_badge, "다시 실행 필요", C_UP)
+        if self.res:
+            _set_badge(self.state_badge, "다시 실행 필요", C_UP)
+        self._notice("다시 실행하면 메인화면·전체전략 손익에 반영됩니다.")
+
+    def _frozen_file(self):
+        return os.path.join(self.user_data_dir, "opt_frozen.json")
+
+    def _load_frozen(self):
+        """고정한 채택값. 선택지에 없는 값은 버린다."""
+        import analysis as trading_opt
+        try:
+            with open(self._frozen_file(), encoding="utf-8") as f:
+                data = json.load(f)
+            return {k: v for k, v in data.items()
+                    if len(v[0]) == len(trading_opt.CHOICES) and all(x in c for x, c in zip(v[0], trading_opt.CHOICES))}
+        except Exception:
+            return {}
+
+    def _save_frozen(self, data):
+        try:
+            with open(self._frozen_file(), "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+        except Exception:
+            traceback.print_exc()
+
+    def _clear_frozen(self, *_):
+        if os.path.exists(self._frozen_file()):
+            os.remove(self._frozen_file())
+        self._notice("채택 고정을 해제했습니다. 다음 실행에서 다시 판정합니다.")
+
+    def _lock_opt(self, *_):
+        busy = self.run_btn.disabled or self.trade_run.disabled
+        self.opt_chip.disabled = self.unfreeze_btn.disabled = busy
+
     def _opts_file(self):
         return os.path.join(self.user_data_dir, "detail_opts.json")
 
     def _saved_opts(self):
         """전략별 저장 옵션. 없거나 선택지에 없는 값은 버린다."""
-        import trading_opt
+        import analysis as trading_opt
         try:
             with open(self._opts_file(), encoding="utf-8") as f:
                 data = json.load(f)
@@ -1957,13 +2023,13 @@ class BacktestApp(App):
             data[key] = opt
             with open(self._opts_file(), "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
-            self._notice("설정을 저장했습니다. 이 전략의 상세분석을 열면 적용됩니다.")
+            self._notice("설정을 저장했습니다. '매매옵션 적용 ON'이고 판정 기준을 통과하면 반영됩니다.")
         except Exception as e:
             traceback.print_exc()
             self._notice("설정 저장 실패: %s" % e)
 
     def _fill_trade(self, key, name, best, use_best, custom=None, chase=False):
-        import trading_opt
+        import analysis as trading_opt
         from kivy.core.window import Window
         opt = custom or (best["opt"] if use_best else trading_opt.DEFAULT)
         data = self.trade_res
@@ -1998,7 +2064,10 @@ class BacktestApp(App):
             grid.add_widget(button(label if value is None else "%s\n%s" % (label, value), value is not None))
         if notes:
             card.add_widget(_wrap("\n".join(notes), 11, C_TEXT))
-        kind = "기본" if opt == trading_opt.DEFAULT else ("최적값" if opt == best["opt"] else "수동")
+        import analysis as option_gate
+        judged = option_gate.judge(self.trade_full, key)
+        kind = "기본" if opt == trading_opt.DEFAULT else (
+            "채택" if opt == judged["opt"] else "최적값" if opt == best["opt"] else "수동")
         grid = new_grid("매매옵션 · %s (누르면 값 변경)" % kind, 4)
         short = ("상품", "진입 시작", "진입 마감", "최대 거래", "손실 중단", "연속 손실", "재진입금지")
         for i, label in enumerate(short):
@@ -2030,10 +2099,21 @@ class BacktestApp(App):
             card.add_widget(_wrap("기본보다 나은 조합이 없습니다.", 11, C_AMBER))
         elif best["check"][1] <= best["check"][0]:
             card.add_widget(_wrap("확인 구간에서 나아지지 않았습니다. 과최적화 가능성이 큽니다.", 11, C_AMBER))
+        card.add_widget(_wrap("전략별 옵션 판정(전체 자료 기간) · 적용-미적용 손익 차이. 채택 조합은 전반·중반으로 고르고 후반으로 확인(세 구간 개선·흑자). 통과=기준은 넘었지만 조합에는 없음", 11, C_AMBER))
+        rows = [["%s=%s" % (r["name"], r["value"])] + [won((a - b) * k) for a, b in zip(r["on"], r["off"])] +
+                ["채택" if r["used"] else "통과" if r["ok"] else "제외"] for r in judged["rows"]]
+        card.add_widget(make_table(["옵션", "전반", "중반", "후반", "판정"], rows, [110, 58, 58, 58, 36], fit=Window.width - dp(62)))
+        card.add_widget(_wrap("채택 조합: %s" % option_gate.opt_label(judged["opt"]), 11, C_TEXT))
+        saved = self._saved_opts().get(key)
+        if self.opt_chip.active:
+            o, src = option_gate.resolve(self.trade_full, key, saved, self._load_frozen())
+            card.add_widget(_wrap("적용값: %s [%s]" % (option_gate.opt_label(o), src), 11, C_AMBER))
+        elif saved is not None:
+            card.add_widget(_wrap("저장값 있음 · 매매옵션 OFF라 적용 안 함", 11, C_AMBER))
         pick = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
-        for label, flag in (("실매매", False), ("최적값", True)):
-            b = _btn(label, C_BLUE if opt == (best["opt"] if flag else trading_opt.DEFAULT) else C_BTN, radius=10, font_size=sp(12))
-            b.bind(on_release=lambda w, f=flag: self._fill_trade(key, name, best, f, None, chase))
+        for label, value in (("실매매", trading_opt.DEFAULT), ("채택", judged["opt"]), ("최적값", best["opt"])):
+            b = _btn(label, C_BLUE if opt == value else C_BTN, radius=10, font_size=sp(12))
+            b.bind(on_release=lambda w, o=value: self._fill_trade(key, name, best, False, o, chase))
             pick.add_widget(b)
         keep = _btn("저장", C_BTN, radius=10, font_size=sp(12))
         keep.bind(on_release=lambda *_: self._save_opt(key, opt))
@@ -2064,12 +2144,12 @@ class BacktestApp(App):
 
     def _chase_key(self, key):
         """메인 전략과 봇 전략은 같은 설정을 쓴다."""
-        import unified
+        import analysis as unified
         return unified.BOT.get(key[2:], key) if key.startswith("M:") else key
 
     def _chase_off_names(self):
         """추격금지를 해제한 전략의 engine 이름."""
-        import unified
+        import analysis as unified
         return ({n for n, b in unified.BOT.items() if b in self.chase_off} |
                 {k[2:] for k in self.chase_off if k.startswith("M:")})
 
@@ -2089,7 +2169,8 @@ class BacktestApp(App):
 
     def _sync_chase(self):
         """수동 선택이 있으면 그것을, 없으면 자동 판정을 따른다."""
-        self.chase_off = ({k for k in self.chase_auto if self.chase_manual.get(k) is not True} |
+        auto = self.chase_auto if self._load_opt_apply() else set()      # OFF = 규칙 기본값
+        self.chase_off = ({k for k in auto if self.chase_manual.get(k) is not True} |
                           {k for k, on in self.chase_manual.items() if not on})
 
     def _save_chase(self):
@@ -2101,8 +2182,11 @@ class BacktestApp(App):
             traceback.print_exc()
 
     def _auto_chase(self, path, delay, slip, say):
-        """앞뒤 절반 모두 OFF 가 나은 전략을 해제로 판정해 저장. 반환: 재현 결과 {True/False: run}."""
-        import unified
+        """영향이 있는데 전반·중반·후반 모두 개선되지는 않은 전략을 해제로 판정해 저장. 반환: 재현 결과 {True/False: run}."""
+        import analysis as unified
+        if self.chase and not self._load_opt_apply() and all(self.chase_manual.values()):
+            return {True: unified.run_all(path, progress=say, delay=delay, slip=slip,
+                                          cache_dir=self.user_data_dir, chase=True)}
         off, runs = unified.auto_chase(path, delay, slip, cache_dir=self.user_data_dir, progress=say)
         self.chase_auto = off - CHASE_COMBINED
         self._save_chase()
@@ -2176,7 +2260,7 @@ class BacktestApp(App):
 
     def _fill_main(self, key, name, option_card=None, desc=None):
         """메인 전략 상세분석. 봇 전략 화면(_fill_trade)과 같은 구성: 설정 현황 · 지표 · 월별 · 일별."""
-        import trading_bridge, trading_opt
+        import trading_bridge; import analysis as trading_opt
         from kivy.core.window import Window
         data = self.trade_res.get("all", self.trade_res)          # 메인 전략 기록은 all 에만 있다
         res = trading_bridge.detail_res(combo_data(data, [key], self.trade_amount, data["capital"]), "C", name)
@@ -2808,6 +2892,7 @@ class BacktestApp(App):
         self.opts, self.best, self.auto, self.auto_main = opts, best, auto, sel
         _set_badge(self.state_badge, "계산 중", C_HEAD)
         self.exec_opt = ex
+        self.exec_opt_apply = self.opt_chip.active
         self.caps = {k: self.trade_amount for k in engine.STRATS + list(self.extra)}
         try:
             with open(os.path.join(self.user_data_dir, "capital.json"), "w", encoding="utf-8") as f:
@@ -2855,7 +2940,15 @@ class BacktestApp(App):
             runs = self._auto_chase(path, x["delay"], x["slip"], prog)
             x["chase_off"] = self._chase_off_names()
             swap = unified.build(path, [k for k in BEST_POOL if k in need], x["delay"], x["slip"], x["chase"],
-                                 cache_dir=self.user_data_dir, progress=prog, off=x["chase_off"], runs=runs)
+                                 cache_dir=self.user_data_dir, progress=prog, off=x["chase_off"], runs=runs, opts=self._saved_opts(),
+                                 apply=self.exec_opt_apply, used=(applied := {}), frozen=(frozen := self._load_frozen()))
+            if self.exec_opt_apply:
+                self._save_frozen(frozen)
+            if self.exec_opt_apply:
+                import analysis as trading_opt; import analysis as option_gate
+                today = date.today().isoformat()
+                extra.append((today, "매매옵션", "ON · 봇 재현 전략에만 적용, 실제 봇 주문과 다름" + ("" if applied else " · 적용된 옵션 없음")))
+                extra += [(today, "매매옵션", "%s: %s [%s]" % (k, option_gate.opt_label(o), s)) for k, (o, s) in sorted(applied.items())]
             prog("계산 중...")
             res = engine.run_backtest(raw, opts, override=swap, progress=prog, capital=self.caps, best=self.best, auto=self.auto, auto_pool=(POOL if self.auto else None), auto_main=self.auto_main,
                                       max_entries=live_rules.MAX_ENTRIES, **self.exec_opt)
@@ -3332,7 +3425,8 @@ class BacktestApp(App):
         cfg = dict(path=self.path, paths=self._trade_paths(), delay=delay, slip=slip, preset=self.preset,
                    range=dict(self.range_val), amount=self.trade_amount, extra=dict(self.extra),
                    combos={n: list(v) for n, v in self.combos.items()},
-                   sel=next((k for k, c in self.auto_chips.items() if c.active), "수동"))
+                   sel=next((k for k, c in self.auto_chips.items() if c.active), "수동"),
+                   screen=self.trade_res, saved=self._saved_opts(), opt_apply=self.opt_chip.active, chase_off=self._chase_off_names())
         from kivy.uix.popup import Popup
         label = _wrap("준비 중", 13, (1, 1, 1, 1))
         popup = Popup(title="엑셀 저장 자료 계산 중 (처음에는 오래 걸립니다)", content=label,
@@ -3386,9 +3480,10 @@ class BacktestApp(App):
         slots = [n for n in engine.SLOTS if combos[n]]
         opts = list(dict.fromkeys(BEST_POOL + ["A1"] + slots + list(cfg["extra"]) + ["최적"]))
         caps = {k: amount for k in engine.STRATS + list(cfg["extra"])}
-        main, trade, fails, groups, parts_of = {}, {}, [], [], {}
+        main, trade, fails, groups, parts_of, full_of = {}, {}, [], [], {}, {}
+        applied_of = {}
         for tag, on in (("ON", True), ("OFF", False)):
-            step = lambda m: say("옵션 %s (%s/2)\n%s" % (tag, "1" if on else "2", m))
+            step = lambda m: say("추격금지 %s (%s/2)\n%s" % (tag, "1" if on else "2", m))
             parts = []
             try:
                 step("메인화면 전략 계산 중")
@@ -3396,7 +3491,9 @@ class BacktestApp(App):
                           slip=cfg["slip"], start_date=start or None, end_date=end or None, chase=on,
                           slots={n: combos[n] for n in engine.SLOTS}, extra=cfg["extra"])
                 kw["override"] = unified.build(cfg["path"], BEST_POOL, cfg["delay"], cfg["slip"], on,
-                                               cache_dir=self.user_data_dir, progress=step)
+                                               cache_dir=self.user_data_dir, progress=step, opts=cfg["saved"],
+                                               apply=cfg["opt_apply"], used=applied_of.setdefault(tag, {}),
+                                               frozen=self._load_frozen())
                 auto = dict(auto="전체", auto_pool=POOL, auto_main=sel)
                 if sel == "수동" and combos["최적"]:       # 최적 곡선은 직접 고른 구성, 순위표는 자동 탐색
                     res = engine.run_backtest(raw, opts, best=combos["최적"], **kw)
@@ -3418,10 +3515,11 @@ class BacktestApp(App):
                     data = part.get("all", part)
                     trade[tag] = data
                     parts_of[tag] = part
+                    full_of[tag] = full
                     step("전체전략 보고서 만드는 중")
                     parts.append(("전체전략", trade_report(part, data, amount)))
                     try:
-                        import trading_rank
+                        import ranking as trading_rank
                         parts.append(("전략점검", trading_rank.review(data, HIDDEN_KEYS, amount)))
                     except Exception as e:
                         traceback.print_exc()
@@ -3436,23 +3534,49 @@ class BacktestApp(App):
             if err:
                 fails.append("%s 전체전략" % tag)
                 parts.append(("전체전략", "전체전략 실패: %s" % err))
-            groups.append((tag + "_", parts))
+            groups.append(("추격" + tag + "_", parts))
         if not main and not trade:
             raise ValueError("계산된 결과가 없습니다: %s" % ", ".join(fails))
         if parts_of:
             say("전 전략·랭킹 그룹 상세분석 (옵션 ON/OFF) 만드는 중")
             try:
-                import detail_export
+                import reports as detail_export
                 groups.append(("상세_", detail_export.excel_parts(parts_of, amount)))
             except Exception:
                 traceback.print_exc()
                 fails.append("옵션별 상세분석")
-        info = ["=== 저장 조건 ===", "ON = 추격금지 켜짐, OFF = 꺼짐",
+            say("옵션 판정·점검 레포트·랭킹 전략 만드는 중")
+            try:
+                import reports as export_extra
+                extra, more = export_extra.parts(parts_of, amount, cache_dir=self.user_data_dir, full=full_of)
+                groups.append(("검토_", extra))
+                fails += more
+            except Exception:
+                traceback.print_exc()
+                fails.append("검토 자료")
+        if cfg["screen"]:                       # 화면에 보이는 결과(전략별 추격금지 설정 반영)
+            say("현재 화면 결과 정리 중")
+            try:
+                import ranking as trading_rank
+                data = cfg["screen"].get("all", cfg["screen"])
+                groups.append(("현재_", [("전체전략", trade_report(cfg["screen"], data, amount)),
+                                         ("전략점검", trading_rank.review(data, HIDDEN_KEYS, amount)),
+                                         ("상세자료", detail_report(data, amount))]))
+            except Exception:
+                traceback.print_exc()
+                fails.append("현재 화면 결과")
+        info = ["=== 저장 조건 ===", "시트의 ON/OFF = 추격금지",
+                "매매옵션(메인 시트)\t%s" % ("ON" if cfg["opt_apply"] else "OFF"),
                 "자료\t%s" % os.path.basename(cfg["path"]), "구간\t%s ~ %s" % (start or "처음", end or "끝"),
                 "투자금\t%d" % amount, "지연(분)\t%d" % cfg["delay"], "슬리피지(틱)\t%d" % cfg["slip"]]
         info += ["%s 구성\t%s" % (n, ", ".join(map(L, v)) or "없음") for n, v in combos.items()]
         if cfg["extra"]:
             info.append("랭킹에서 추가한 전략은 저장 당시 값이라 ON/OFF 가 같습니다")
+        import analysis as option_gate
+        info.append("추격금지 해제 전략\t%s" % (", ".join(sorted(cfg["chase_off"])) or "없음"))
+        info += ["적용(추격%s) %s\t%s [%s]" % (t, k, option_gate.opt_label(o), s)
+                 for t, got in applied_of.items() for k, (o, s) in sorted(got.items())]
+        info += ["직접 저장한 옵션 %s\t%s" % (k, option_gate.opt_label(v)) for k, v in cfg["saved"].items()]
         info += ["실패\t%s" % (", ".join(fails) or "없음")]
         head = [("조건", "\n".join(info)), ("비교", compare_report(main, trade, amount))]
         return [("", head)] + groups, fails

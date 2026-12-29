@@ -1437,12 +1437,12 @@ A7A_BOOST_MULT = 2               # H12강도: 확신 구간 진입 배수(틀린
 #       ③ 1분 격자는 평가 시각 "이하" 마지막 표본(룩어헤드 없음 - 명세 12-16의 보수 기준에 가까움) ④ 비용은 실제 수수료/슬리피지(명세 편도 2bp 가정)
 #   ⚠️ 48거래일 표본으로 고른 파라미터이며 표본 안 성과는 낙관적이다(명세 8장). 평가 시작 시각(09:30 정렬)에 크게 의존한다. 처음엔 가상매매로 확인한 뒤 켜는 것을 권한다.
 try:
-    import strategy15 as S15
+    import strategies as S15
     S15_AVAILABLE = True
 except Exception as _s15_err:          # 모듈이 없어도 나머지 전략은 종전대로 동작한다(조합4개만 쉼)
     S15 = None
     S15_AVAILABLE = False
-    logger.warning(f"[조합4개] strategy15.py 로드 실패 - 조합4개 비활성: {_s15_err}")
+    logger.warning(f"[조합4개] strategies.py 로드 실패 - 조합4개 비활성: {_s15_err}")
 S15_SUM_KEY = "s15"
 S15_LEG_KEYS = ("s15a", "s15b", "s15c", "s15d", "s15m")      # ⭐ 2026-12-12: s15m = 옵션 ① 의 A참조 레그(조합4개 합산 행에 포함)
 STRATEGY_NAME[S15_SUM_KEY] = "조합4개 (1.개외기/수급·2.개반외기/수급·3.개반/수급·4.지수/1.0% 균등)"
@@ -1466,12 +1466,12 @@ S15_COST_FRAC = 0.0002           # 손실한도 판정용 비용 가정(편도 2
 #   ⚠️ 수량: B 레그 수량 = floor(고정수량 × 0.25 × (1-w)) 이며 1주 미만은 1주로 올림(XF_CUT_QTY_MODE=floor1). 고정수량이 작으면(<8주) ① 의 B 축소는 실제로 적용되지 않고(레그당 1주 유지) A 몫만 추가된다.
 #   ⚠️ 표본 내 사후 결과(51일)이며 신규 40거래일 판정 전까지 소액 병행 관찰 대상(백테스트 v10 §5-3). 임계(100bp, 50%)는 신규일 결과로 다시 고르지 않는다.
 try:
-    import strategy_amom as AM
+    import strategies as AM
     AM_AVAILABLE = True
 except Exception as _am_err:           # 모듈이 없어도 나머지 전략은 종전대로 동작한다(A 전략과 옵션 ① 만 쉼)
     AM = None
     AM_AVAILABLE = False
-    logger.warning(f"[A전략] strategy_amom.py 로드 실패 - A 전략/조합4개 옵션 ① 비활성: {_am_err}")
+    logger.warning(f"[A전략] strategies.py 로드 실패 - A 전략/조합4개 옵션 ① 비활성: {_am_err}")
 AMOM_KEY = "amom"
 S15M_KEY = "s15m"
 S15_B_LEG_KEYS = ("s15a", "s15b", "s15c", "s15d")      # ① 의 "전일 B 일손익" = 이 4개 레그 합(s15m 제외)
@@ -1983,7 +1983,7 @@ def _sanitize_risk_guard(raw) -> dict:
 C7_RE_AFTER_EXIT = ("immediate", "reconfirm", "block_day")
 C7_RE_DEFAULT = {"loss_min": -1, "after_exit": "immediate", "reconfirm_min": 5, "filter_on": False, "filter_cool_min": 10}
 
-# ⭐ 2026-11-24 신규: 매수(진입) 횟수 제한 - 대시보드 "매수 횟수 제한" 설정(entry_limit). 모든 실매매 전략에 각각 적용한다(가상매매 제외).
+# ⭐ 2026-11-24 신규: 매수(진입) 횟수 제한 - 대시보드 "매수 횟수 제한" 설정(entry_limit). 모든 실매매·가상매매 전략에 각각 적용한다(2026-12-29 설정 통일).
 #   ⭐ 2026-11-24(2): 전략별 개별 설정 추가 - take_profit/risk_guard 와 같은 "전체값 + 전략별 개별값" 구조.
 #     전체값(최상위 enabled/max_entries/scope)은 개별값이 없는 모든 전략이 따르고,
 #     per_strategy {전략키: {enabled?, max_entries?, scope?}} 는 필드별 개별값이다(없는 필드 = 전체값을 따름, enabled=False = 그 전략만 제한 없음).
@@ -2364,8 +2364,8 @@ _loss_ctx = {"day": None, "limits": None}
 
 
 def _loss_limit(kind: str) -> int:
-    if _virt_on():
-        return 0          # 가상매매는 손실한도/경고 대상 아님
+    if _virt_on() and kind == "total":
+        return 0          # 전체 합산 한도는 실매매 합계 전용(가상 전략을 모두 더하면 의미가 없다). 나머지 한도는 실매매와 같다
     return _loss_limit_real(kind)
 
 
@@ -10361,17 +10361,22 @@ def _b8b_tick_guarded(kis) -> None:
 # ---------------------------------------------------------------
 _tp_state = {"date": None, "blocked": {}}      # blocked: {전략키: [방향(+1/-1), ...]} - 당일 재진입 차단 목록
 _tp_next_ts = 0.0
+_tp_state_v = {"date": None, "blocked": {}}
+_tp_next_ts_v = 0.0
 _tp_err_ts = 0.0
 
 
 def _tp_load_state(today_str: str) -> dict:
-    global _tp_state
-    if _tp_state.get("date") == today_str:
-        return _tp_state
+    global _tp_state, _tp_state_v
+    virt = _virt_on()
+    cur = _tp_state_v if virt else _tp_state
+    path = _virt_file(TAKE_PROFIT_STATE_FILE) if virt else TAKE_PROFIT_STATE_FILE
+    if cur.get("date") == today_str:
+        return cur
     st = {"date": today_str, "blocked": {}}
     try:
-        if os.path.exists(TAKE_PROFIT_STATE_FILE):
-            with open(TAKE_PROFIT_STATE_FILE, "r", encoding="utf-8") as f:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
             if raw.get("date") == today_str and isinstance(raw.get("blocked"), dict):
                 for k, dirs in raw["blocked"].items():
@@ -10379,20 +10384,24 @@ def _tp_load_state(today_str: str) -> dict:
                         st["blocked"][k] = [d for d in dirs if d in (1, -1)]
     except Exception as e:
         logger.warning(f"[익절] 상태 파일 읽기 실패(오늘 차단 목록 없이 시작): {e}")
-    _tp_state = st
+    if virt:
+        _tp_state_v = st
+    else:
+        _tp_state = st
     return st
 
 
 def _tp_save_state() -> None:
     try:
-        _atomic_write_text(TAKE_PROFIT_STATE_FILE, json.dumps(_tp_state, ensure_ascii=False))
+        path, state = (_virt_file(TAKE_PROFIT_STATE_FILE), _tp_state_v) if _virt_on() else (TAKE_PROFIT_STATE_FILE, _tp_state)
+        _atomic_write_text(path, json.dumps(state, ensure_ascii=False))
     except Exception as e:
         logger.warning(f"[익절] 상태 파일 저장 실패(메모리 차단 목록은 유지): {e}")
 
 
 def _tp_entry_blocked(key: str, d: int) -> bool:
     """익절로 청산한 (전략, 방향)의 당일 재진입 차단 여부. d: +1 KODEX200 / -1 인버스. 가상매매는 대상 아님."""
-    if _virt_on() or not TAKE_PROFIT_BLOCK_SAME_DIR:
+    if not TAKE_PROFIT_BLOCK_SAME_DIR:
         return False
     st = _tp_load_state(datetime.now(KST).date().isoformat())
     return d in (st["blocked"].get(key) or [])
@@ -10400,7 +10409,7 @@ def _tp_entry_blocked(key: str, d: int) -> bool:
 
 def _tp_pct_for(key: str, cfg: Optional[dict] = None) -> float:
     """전략의 유효 익절 %: 개별값(있으면, 0 포함) → 전체값 순. 가상매매는 0."""
-    if _virt_on() or key == "xadd":      # ⭐ 2026-12-05: 추가전략은 자체 규칙(+2% 이동/종가 청산)만 쓰므로 일괄 익절 제외
+    if key == "xadd":      # ⭐ 2026-12-05: 추가전략은 자체 규칙(+2% 이동/종가 청산)만 쓰므로 일괄 익절 제외
         return 0.0
     try:
         tp = (cfg if cfg is not None else _get_strategy_settings_raw()).get("take_profit") or {}
@@ -10413,16 +10422,19 @@ def _tp_pct_for(key: str, cfg: Optional[dict] = None) -> float:
 
 
 def _take_profit_tick_impl(kis) -> None:
-    global _tp_next_ts
+    global _tp_next_ts, _tp_next_ts_v
     now = datetime.now(KST)
     if not is_trading_day(now.date()):
         return
     hhmm = now.strftime("%H:%M")
     if hhmm < "09:01" or hhmm >= INTRADAY_FINAL_SELL_TIME:      # 15:25부터는 전량청산이 처리한다
         return
-    if time.time() < _tp_next_ts:
+    if time.time() < (_tp_next_ts_v if _virt_on() else _tp_next_ts):
         return
-    _tp_next_ts = time.time() + TAKE_PROFIT_CHECK_SEC
+    if _virt_on():
+        _tp_next_ts_v = time.time() + TAKE_PROFIT_CHECK_SEC
+    else:
+        _tp_next_ts = time.time() + TAKE_PROFIT_CHECK_SEC
     cfg = _get_strategy_settings_raw()
     tp = cfg.get("take_profit") or {}
     if not (float(tp.get("global_pct") or 0) > 0 or any(float(v) > 0 for v in (tp.get("per_strategy") or {}).values())):
@@ -10475,7 +10487,8 @@ def _take_profit_tick_impl(kis) -> None:
             st["blocked"][key].append(d)
             _tp_save_state()
         if _b8b_close(kis, d, f"익절+{pct:g}%", key=key):
-            notify_alert("info", f"{name} {side_txt} 익절 청산(평가수익률 {ret:+.2f}% ≥ +{pct:g}%)"
+            if not _virt_on():
+                notify_alert("info", f"{name} {side_txt} 익절 청산(평가수익률 {ret:+.2f}% ≥ +{pct:g}%)"
                                  + (" - 오늘 같은 방향 재진입 차단" if TAKE_PROFIT_BLOCK_SAME_DIR else ""))
             ledger = _load_strategy_ledger()                    # 청산 반영 후 다음 대상 계산
             try:
@@ -10485,6 +10498,21 @@ def _take_profit_tick_impl(kis) -> None:
         else:
             logger.warning(f"[{name}] 익절 청산 체결 미확인 - 다음 점검에서 다시 판정")
             ledger = _load_strategy_ledger()
+
+
+_virtual_err_ts = {}
+
+
+def _virtual_tick_guarded(impl, tag: str, kis) -> None:
+    """가상 원장 점검. 실패하면 실매매처럼 30초 쉰다(경고가 매 틱 쌓이지 않게)."""
+    if time.time() - _virtual_err_ts.get(tag, 0) < 30:
+        return
+    try:
+        with _virtual_ctx(True):
+            impl(kis)
+    except Exception as e:
+        _virtual_err_ts[tag] = time.time()
+        logger.warning(f"[{tag}] 가상매매 처리 실패(실매매에는 영향 없음): {e}")
 
 
 def _take_profit_tick_guarded(kis) -> None:
@@ -10498,6 +10526,7 @@ def _take_profit_tick_guarded(kis) -> None:
         _tp_err_ts = time.time()
         logger.error(f"[익절] 처리 실패(다른 전략에는 영향 없음): {e}")
         notify_alert("error", f"익절 처리 실패: {e}")
+    _virtual_tick_guarded(_take_profit_tick_impl, "익절", kis)
 
 
 # ---------------------------------------------------------------
@@ -10963,6 +10992,8 @@ def _late_cut_block_reason(key: str, d: int = 0, topup: bool = False) -> Optiona
 _risk_state = {"date": None, "halted": {}, "combined": None, "reentry": {}, "streak": {}, "streak_halt": {}, "entry": {}, "acc": {}, "entries": {}, "pnl_day": {}}      # halted: {키: {pnl, lim, pct}} / combined: {pnl, lim, pct} / reentry: {키: {"1": 만료epoch, "-1": 만료epoch}}
 _risk_lock = threading.RLock()
 _risk_next_ts = 0.0
+_risk_state_v = {"date": None}      # 가상매매 전용 상태(파일도 *_virtual.json)
+_risk_next_ts_v = 0.0
 _risk_err_ts = 0.0
 
 
@@ -11004,7 +11035,12 @@ def _risk_included(rg: dict, key: str) -> bool:
 
 
 def _risk_load_state(today_str: str) -> dict:
-    global _risk_state
+    global _risk_state, _risk_state_v
+    if _virt_on():
+        with _risk_lock:
+            if _risk_state_v.get("date") != today_str:
+                _risk_state_v = _risk_read_state(today_str, _virt_file(RISK_STATE_FILE))
+            return _risk_state_v
     with _risk_lock:
         if _risk_state.get("date") == today_str:
             return _risk_state
@@ -11013,10 +11049,20 @@ def _risk_load_state(today_str: str) -> dict:
         _set_warning("riskloss:__combined__", None)
         for _k in list((_risk_state.get("streak_halt") or {}).keys()):
             _set_warning("riskstreak:" + _k, None)
+        _risk_state = _risk_read_state(today_str, RISK_STATE_FILE)
+        return _risk_state
+
+
+def _virt_file(path: str) -> str:
+    root, ext = os.path.splitext(path)
+    return root + "_virtual" + ext
+
+
+def _risk_read_state(today_str: str, path: str) -> dict:
         st = {"date": today_str, "halted": {}, "combined": None, "reentry": {}, "streak": {}, "streak_halt": {}, "entry": {}, "acc": {}, "entries": {}, "pnl_day": {}}
         try:
-            if os.path.exists(RISK_STATE_FILE):
-                with open(RISK_STATE_FILE, "r", encoding="utf-8") as f:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
                     raw = json.load(f)
                 if raw.get("date") == today_str:
                     if isinstance(raw.get("halted"), dict):
@@ -11043,14 +11089,14 @@ def _risk_load_state(today_str: str) -> dict:
                                 st["entries"][k] = [int(x) for x in lst if isinstance(x, int) and not isinstance(x, bool) and x in (1, -1)]
         except Exception as e:
             logger.warning(f"[위험관리] 상태 파일 읽기 실패(오늘 중지/재진입금지 목록 없이 시작): {e}")
-        _risk_state = st
         return st
 
 
 def _risk_save_state() -> None:
     try:
         with _risk_lock:
-            _atomic_write_text(RISK_STATE_FILE, json.dumps(_risk_state, ensure_ascii=False))
+            path, state = (_virt_file(RISK_STATE_FILE), _risk_state_v) if _virt_on() else (RISK_STATE_FILE, _risk_state)
+            _atomic_write_text(path, json.dumps(state, ensure_ascii=False))
     except Exception as e:
         logger.warning(f"[위험관리] 상태 파일 저장 실패(메모리 상태는 유지): {e}")
 
@@ -11109,8 +11155,6 @@ def _risk_block_reason(key: str, d: int, topup: bool = False) -> Optional[str]:
     _rr_late = _late_cut_block_reason(key, d, topup)  # ⭐ 2026-12-07: 늦은 시각 이후 신규 진입 무시
     if _rr_late:
         return _rr_late
-    if _virt_on():
-        return None
     try:
         rg = _risk_cfg()
         st = _risk_load_state(datetime.now(KST).date().isoformat())
@@ -11143,8 +11187,6 @@ def _risk_entry_blocked(key: str, d: int) -> bool:
 def _risk_note_loss_exit(key: str, sym_key: str) -> None:
     """손실로 청산된 (전략, 방향)의 재진입금지 만료 시각을 기록한다(_ledger_sell 에서 realized < 0 일 때 호출). 예외는 삼킨다."""
     try:
-        if _virt_on():
-            return
         rg = _risk_cfg()
         mins = int(_risk_eff(rg, key, "reentry_min") or 0)
         if mins <= 0:
@@ -11164,8 +11206,6 @@ def _risk_note_entry(key: str, sym_key: Optional[str] = None) -> None:
     ① (2026-11-24) 매수(진입) 횟수 제한용으로 오늘 이 전략의 진입 방향(+1 KODEX200 / -1 인버스)을 순서대로 기록한다(제한이 꺼져 있어도 기록 - 중간에 켜도 횟수가 맞도록).
     ② 최소 보유 판정용 진입 시각을 기록한다."""
     try:
-        if _virt_on():
-            return
         st = _risk_load_state(datetime.now(KST).date().isoformat())
         changed = False
         if sym_key in ("kospi200", "inverse"):
@@ -11195,8 +11235,6 @@ def _risk_note_entry(key: str, sym_key: Optional[str] = None) -> None:
 def _risk_note_sell(key: str, sym_key: str, realized: float, closed: bool) -> None:
     """원장 매도 반영 시 호출(_ledger_sell). 한 번의 진입~전량 청산 손익을 모아 연속 손실 횟수를 센다(손실 +1, 이익 → 0). 예외는 삼킨다."""
     try:
-        if _virt_on():
-            return
         st = _risk_load_state(datetime.now(KST).date().isoformat())
         ak = f"{key}|{sym_key}"
         msg = None
@@ -11220,7 +11258,7 @@ def _risk_note_sell(key: str, sym_key: str, realized: float, closed: bool) -> No
                 elif total > 0:
                     st["streak"][key] = 0
         _risk_save_state()
-        if msg:
+        if msg and not _virt_on():
             logger.warning(f"[위험관리] {msg}")
             _set_warning("riskstreak:" + key, msg)
             threading.Thread(target=notify_alert, args=("warning", msg), daemon=True).start()
@@ -11231,8 +11269,6 @@ def _risk_note_sell(key: str, sym_key: str, realized: float, closed: bool) -> No
 def _risk_minhold_remaining(key: str) -> float:
     """진입 후 최소 보유 시간이 아직 남은 초(없거나 꺼짐/진입 시각 불명이면 0). 계산 실패 시 0(보류하지 않음)."""
     try:
-        if _virt_on():
-            return 0.0
         mins = int(_risk_eff(_risk_cfg(), key, "min_hold_min") or 0)
         if mins <= 0:
             return 0.0
@@ -11278,20 +11314,23 @@ def _risk_flatten(kis, ledger: dict, keys, why: str) -> dict:
 
 
 def _risk_guard_tick_impl(kis) -> None:
-    global _risk_next_ts
+    global _risk_next_ts, _risk_next_ts_v
     now = datetime.now(KST)
     if not is_trading_day(now.date()):
         return
     hhmm = now.strftime("%H:%M")
     if hhmm < "09:01" or hhmm >= INTRADAY_FINAL_SELL_TIME:      # 15:25부터는 전량청산이 처리한다
         return
-    if time.time() < _risk_next_ts:
+    if time.time() < (_risk_next_ts_v if _virt_on() else _risk_next_ts):
         return
-    _risk_next_ts = time.time() + RISK_CHECK_SEC
+    if _virt_on():
+        _risk_next_ts_v = time.time() + RISK_CHECK_SEC
+    else:
+        _risk_next_ts = time.time() + RISK_CHECK_SEC
     rg = _risk_cfg()
     g = rg["global"]
     any_loss = (g.get("loss_pct") or 0) > 0 or any((v.get("loss_pct") or 0) > 0 for v in rg["per_strategy"].values())
-    comb_pct = g.get("combined_pct") or 0
+    comb_pct = 0 if _virt_on() else (g.get("combined_pct") or 0)      # 합산 한도는 실매매 전용
     if not (any_loss or comb_pct > 0):
         return                                                  # 위험관리 설정이 전혀 없으면 원장도 읽지 않는다
     if _market_halted():          # 위험관리 청산은 '매매 중지' 중에도 동작한다
@@ -11333,8 +11372,9 @@ def _risk_guard_tick_impl(kis) -> None:
         with _risk_lock:
             st["halted"][key] = {"pnl": round(pnl), "lim": round(lim), "pct": pct}
         _risk_save_state()
-        _set_warning("riskloss:" + key, msg)
-        notify_alert("warning", msg)
+        if not _virt_on():
+            _set_warning("riskloss:" + key, msg)
+            notify_alert("warning", msg)
 
     # ③ 합산한도 (합산 포함 전략들의 당일 손익 합계)
     if comb_pct > 0 and not st["combined"]:
@@ -11376,6 +11416,7 @@ def _risk_guard_tick_guarded(kis) -> None:
         _risk_err_ts = time.time()
         logger.error(f"[위험관리] 처리 실패(다른 전략에는 영향 없음): {e}")
         notify_alert("error", f"위험관리 처리 실패: {e}")
+    _virtual_tick_guarded(_risk_guard_tick_impl, "위험관리", kis)
 
 
 

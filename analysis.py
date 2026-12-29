@@ -1,0 +1,532 @@
+# -*- coding: utf-8 -*-
+"""상세분석·옵션 판정·장중 전략 통합. 통합: trading_opt.py + option_gate.py + unified.py"""
+import itertools
+import trading_bridge as tb
+import trading_bridge as live_rules
+from engine import mdd
+import threading
+import traceback
+import engine
+import ranking as strategy_score
+import trading_bridge
+
+
+# ======================================================================
+# 원본: trading_opt.py
+# 매매전략 상세분석 보조: 설명·설정현황·매매옵션 자동최적화·거래현황. 저장된 거래 기록만 써서 다시 계산하지 않는다.
+# ======================================================================
+MDD_RATIO = 1.0          # 최적화 옵션의 선정 구간 MDD 상한 = 기본 옵션 MDD x 이 값
+
+# 매매옵션 후보(각 항목의 첫 값 = 기본, 제한 없음)
+GRID = (("상품", ("양방향", "KODEX200만", "인버스만")),
+        ("신규진입 시작", (None,)),          # 저장된 거래만으로는 지연 진입 가격을 알 수 없어 최적화에서 제외
+        ("신규진입 마감", (None, "13:00", "14:00", "14:30")),
+        ("하루 최대 거래", (None, 1)),
+        ("일 손실 시 중단", (None, 0.5, 1.0)),          # 기준 금액 대비 %
+        ("연속 손실 종료(회)", (None, 2)),
+        ("손실 후 재진입금지(분)", (None, 30)))
+DEFAULT = tuple(v[0] for _, v in GRID)
+CHOICES = (GRID[0][1],                                  # 화면에서 누를 때마다 차례로 바뀌는 값(수동 설정)
+           (None, "10:00", "10:30", "11:00"),            # 시작: 그 전에 진입한 거래를 뺀다(지연 진입은 계산하지 않음)
+           (None, "11:00", "13:00", "14:00", "14:30"),
+           (None, 1),
+           (None, 0.5, 1.0, 2.0),
+           (None, 2, 3),
+           (None, 30, 60))
+
+def _filter(trades, opt, base):
+    """하루 거래 [상품, 진입, 청산, 수량, 손익] 중 옵션을 지키는 것만."""
+    side, start, end, most, stop, streak, wait = opt
+    mins = lambda s: int(s[:2]) * 60 + int(s[3:5])
+    out = []
+    for t in sorted(trades, key=lambda t: t[1]):
+        if side != "양방향" and t[0] != ("L" if side == "KODEX200만" else "I"):
+            continue
+        if (start and t[1] < start) or (end and t[1] >= end):
+            continue
+        if most and len(out) >= most:
+            break
+        if stop and sum(x[4] for x in out if x[2] <= t[1]) <= -base * stop / 100:
+            continue
+        past = sorted((x for x in out if x[2] <= t[1]), key=lambda x: x[2])
+        if streak and any(all(x[4] < 0 for x in past[i:i + streak]) for i in range(len(past) - streak + 1)):
+            continue
+        if wait and any(x[4] < 0 and x[0] == t[0] and mins(t[1]) - mins(x[2]) < wait for x in past):
+            continue
+        out.append(t)
+    return out
+
+LEGS = ("s15a", "s15b", "s15c", "s15d")
+
+def countable(recs, key):
+    """거래 횟수·손익 누적에 따르는 옵션(최대 거래, 손실 중단, 연속 손실, 재진입금지)을 계산할 수 있는지.
+    SW 계열은 여러 레그를 합친 기록뿐이라 불가, 조합4개는 하위 4개 기록이 있을 때만 가능."""
+    if key.startswith("sw"):
+        return False
+    return key != "s15" or all(k in r for r in recs.values() if key in r for k in LEGS)
+
+def filter_day(day, key, opt, base):
+    """하루치 기록 {전략키: 기록}에서 옵션을 적용한 거래. 조합4개는 레그별로 적용한 뒤 1/4 씩 합친다."""
+    if opt == DEFAULT:
+        return day.get(key, {}).get("tr", [])
+    if key == "s15" and all(k in day for k in LEGS):
+        return [[t[0], t[1], t[2], t[3] / 4, t[4] / 4] for k in LEGS for t in _filter(day[k]["tr"], opt, base)]
+    if key == "s15" or key.startswith("sw"):          # 합친 기록: 거래 하나씩 판단하는 옵션(상품·시간)만
+        opt = opt[:3] + DEFAULT[3:]
+    return _filter(day.get(key, {}).get("tr", []), opt, base)
+
+def optimize(result, key, mdd_ratio=MDD_RATIO):
+    """앞 2/3 기간에서 MDD 가 상한(기본 MDD x mdd_ratio) 이내인 옵션 중 총손익 최대. 뒤 1/3 은 확인용으로만 쓴다."""
+    days = [result["recs"].get(d["date"], {}) for d in result["market"]]
+    cut = len(days) * 2 // 3
+    base = result["capital"]
+
+    def score(opt, part):
+        kept = [filter_day(day, key, opt, base) for day in part]
+        daily = [sum(t[4] for t in day) for day in kept]
+        return sum(daily), sum(map(len, kept)), mdd(daily)
+
+    best = DEFAULT
+    top, _, base_mdd = score(DEFAULT, days[:cut])
+    for opt in itertools.product(*(v for _, v in GRID)):
+        pnl, n, dd = score(opt, days[:cut])
+        if pnl > top and n >= 10 and dd >= base_mdd * mdd_ratio:     # 거래 10건 미만 조합은 제외
+            best, top = opt, pnl
+    a, b = score(DEFAULT, days[:cut]), score(best, days[:cut])
+    c, d = score(DEFAULT, days[cut:]), score(best, days[cut:])
+    return {"use": best != DEFAULT and d[0] > c[0], "opt": best, "cut": cut, "n": len(days), "train": (a[0], b[0]), "check": (c[0], d[0]),
+            "train_mdd": (a[2], b[2]), "check_mdd": (c[2], d[2])}
+
+
+def option_text(opt):
+    return "\n".join("%s: %s" % (name, "실매매 기본" if v is None else ("%.1f%%" % v if name == "일 손실 시 중단" else v))
+                     for (name, _), v in zip(GRID, opt))
+
+def view(result, key, name, amount, opt):
+    """(engine 형식 결과, 날짜별 거래) - 옵션 적용 후 매매금액(amount 원)으로 환산."""
+    base, k = result["capital"], amount / result["capital"]
+    recs, trades = {}, []
+    for d in result["market"]:
+        r = result["recs"].get(d["date"], {}).get(key) or {}
+        tr = r.get("tr", [])
+        if opt == DEFAULT:
+            pnl = r.get("pnl", 0.0)
+        else:
+            tr = filter_day(result["recs"].get(d["date"], {}), key, opt, base)
+            pnl = sum(t[4] for t in tr)
+        tr = [[t[0], t[1], t[2], t[3], t[4] * k] for t in sorted(tr, key=lambda t: t[1])]
+        recs[d["date"]] = {key: {"pnl": pnl * k, "trades": len(tr), "tr": tr}}
+        trades.append(tr)
+    res = tb.detail_res({"market": result["market"], "capital": amount, "recs": recs}, key, name)
+    return res, trades
+
+def month_rows(res, trades, name):
+    out = []
+    for month in sorted({d[:7] for d in res["dates"]}):
+        ts = [t for d, day in zip(res["dates"], trades) if d.startswith(month) for t in day]
+        pnl = sum(d["vals"][name] for d in res["daily"] if d["date"].startswith(month))
+        out.append((month[2:], len(ts), sum(t[0] == "L" for t in ts), sum(t[0] == "I" for t in ts),
+                    "%.0f%%" % (100.0 * sum(t[4] > 0 for t in ts) / len(ts)) if ts else "-", pnl))
+    return out
+
+BASIC_DESC = {
+    "personal": "개인 순매수 증감 방향을 따라 매매(증가→KODEX200, 감소→인버스).",
+    "personal_rev": "개인 순매수 증감의 반대 방향으로 매매.",
+    "foreign": "외국인 순매수 증감 방향을 따라 매매.",
+    "institution": "기관 순매수 증감 방향을 따라 매매.",
+    "consensus": "투표 주체 중 2곳 이상이 같은 방향이면 그 방향으로 매매.",
+    "pair": "지정된 두 주체의 방향이 같을 때 매매.",
+    "similarity": "지수와 유사도가 가장 높은 주체의 방향을 따라 매매.",
+    "idx_momentum": "지수가 장중 저점에서 일정 비율 오르면 인버스 진입, 이후 고점에서 일정 비율 내리면 청산.",
+    "s5u": "봇의 S5U 지수 신호에 따라 진입·청산.",
+    "s15": "1.개외기/수급·2.개반외기/수급·3.개반/수급·4.지수/1.0% 을 25%씩 합산.",
+    "s15a": "당일 가상 수익이 가장 큰 주체(개인·외국인·기관)의 누적 순매수 방향을 따름.",
+    "s15b": "개인반대·외국인·기관 중 수익 최고 주체의 30분 증감 방향을 따름.",
+    "s15c": "개인 30분 증감의 반대 방향. 손절 있음.",
+    "s15d": "09:30 KODEX200 대비 하락하면 인버스, 1.0% 이상 오르면 KODEX200 (30분 간격, 그 사이는 유지).",
+    "s15m": "전일 조합4개 가 손실인 날에만 지수/0.2%을 50% 비중으로 매매(가정).",
+    "amom_a1": "A2 와 같은 규칙을 30분 간격·상승 1.0%·지수 필터 없이 적용.",
+    "amom": "첫 확인 시각 KODEX200 대비 하락하면 인버스, 기준 이상 오르면 KODEX200.",
+}
+
+def describe(key):
+    m = tb._load()
+    return BASIC_DESC.get(key) or m.V_MODE_DESC.get(key) or getattr(m, "STRATEGY_NAME", {}).get(key) or "코드에 설명이 없는 전략입니다."
+
+ITEMS = ("첫 평가", "마지막 평가", "평가 간격(분)", "관찰 창(분)", "확인(분)", "임계값", "하위 전략", "필요 표 수",
+         "기준 상승률", "지수 필터", "최소 보유(분)", "손절(bp)", "하루 매수", "당일 손실한도", "청산필터", "비중")
+_ALIAS = {"시작": "첫 평가", "간격(분)": "평가 간격(분)", "손실한도": "당일 손실한도"}
+_LEG = {"M:B-1": "s15a", "M:B-2": "s15b", "M:B-3": "s15c", "M:B": "s15"}
+_OFF = ("없음", "끔", "0")
+
+def settings(key):
+    k = _LEG.get(key, key)
+    if k.startswith("M:"):
+        return live_rules.text(key)
+    return _code(k) + "\n" + live_rules.text(k)
+
+def setting_items(key):
+    """(모든 설정항목 [(이름, 적용값 또는 None)], 항목이 아닌 안내 줄)"""
+    found, notes = {}, []
+    for line in settings(key).replace(" · 비중 ", "\n비중: ").split("\n"):
+        name, sep, value = line.partition(": ")
+        name = _ALIAS.get(name, name)
+        if sep and name in ITEMS:
+            if value not in _OFF:
+                found[name] = value
+        elif "별도 설정값" not in line:
+            notes.append(line)
+    return [(n, found.get(n)) for n in ITEMS], notes
+
+def option_items(opt):
+    return [(name, None if v is None or v == "양방향" else ("%.1f%%" % v if name == "일 손실 시 중단" else str(v)))
+            for (name, _), v in zip(GRID, opt)]
+
+def _code(key):
+    """코드 기본값(대시보드 설정은 읽지 않는다)."""
+    m = tb._load()
+    if key in getattr(m, "V_VARIANTS", {}):
+        v = m.V_VARIANTS[key]
+        names = (("interval", "평가 간격(분)"), ("first_eval", "첫 평가"), ("last_eval", "마지막 평가"), ("window", "관찰 창(분)"),
+                 ("threshold", "임계값"), ("subs", "하위 전략"), ("min_agree", "필요 표 수"), ("confirm", "확인(분)"))
+        rows = []
+        for k, label in names:
+            if k in v:
+                x = v[k]
+                if k == "subs":
+                    x = ", ".join(s if isinstance(s, str) else str(s[0]) for s in x)
+                rows.append("%s: %s" % (label, x))
+        hold = v.get("min_hold_min", v.get("hold_min"))
+        if hold is not None:
+            rows.append("최소 보유(분): %s" % hold)
+        if v.get("loss_on") and v.get("loss_limit_pct"):
+            rows.append("당일 손실한도: %s%%" % v["loss_limit_pct"])
+        if v.get("ramp_on"):
+            rows.append("비중: " + " → ".join("%s %.0f%%" % (t[:5], w * 100) for t, w in v["ramp"]))
+        return "\n".join(rows)
+    if key in ("s15", "s15a", "s15b", "s15c", "s15d"):
+        hm = lambda t: "%02d:%02d" % divmod(540 + t, 60)
+        rows = ["첫 평가: " + hm(m.S15.EVAL_FIRST), "마지막 평가: " + hm(m.S15.EVAL_LAST), "평가 간격(분): %d" % m.S15.EVAL_STEP]
+        if key == "s15":
+            return "\n".join(rows + ["하위 전략: 1.개외기/수급, 2.개반외기/수급, 3.개반/수급, 4.지수/1.0%", "비중: 레그당 1/4"])
+        spec = m.S15.LEG_SPECS[key]
+        if key in ("s15b", "s15c"):
+            rows.append("관찰 창(분): 30")
+        if key == "s15d":
+            rows += ["기준 상승률: %s%%" % m.AM.A1_PARAMS["k"], "지수 필터: %s" % ("켬" if m.AM.A1_PARAMS["idx_filter"] else "끔")]
+        return "\n".join(rows + ["최소 보유(분): %s" % spec["min_hold"], "손절(bp): %s" % (spec["loss_bp"] or "없음")])
+    if key in ("amom", "amom_a1"):
+        p = m.AMOM_PARAMS_DEFAULT if key == "amom" else m.AM.A1_PARAMS
+        return "시작: %s\n간격(분): %s\n기준 상승률: %s%%\n지수 필터: %s" % (p["t0"], p["interval"], p["k"], "켬" if p["idx_filter"] else "끔")
+    return "별도 설정값 표시 없음(코드 기본 규칙)"
+
+
+# ======================================================================
+# 원본: option_gate.py
+# 전략별 옵션 판정: 전반·중반(앞 2/3)으로 고르고 후반(뒤 1/3)으로 한 번 확인한다. 세 구간 모두 적용이 흑자이고 미적용보다 커야 채택.
+# ======================================================================
+PERIODS = ("전반", "중반", "후반")
+MIN_DAYS = 9          # 구간당 최소 3일
+MIN_TRADES = 5        # 옵션 적용 후 구간마다 남아야 하는 거래 수(거래를 없애 이기는 것 방지)
+MIN_GAIN = 0.001      # 구간마다 필요한 개선폭(투자금 대비)
+MIN_NEW = 10          # 고정한 채택값을 다시 확인하는 데 필요한 새 거래일
+EPS = 0.5             # 원
+START = 1             # '신규진입 시작'은 늦게 들어갔을 때의 가격 기록이 없어 판정 제외
+GATE_CHASE = "추격금지"
+NO_EFFECT = "영향 없음"
+PER_TRADE = 3         # GRID 의 앞 3개(상품·시작·마감)는 거래 하나씩 판단한다
+
+
+def thirds(values):
+    n = len(values)
+    return [sum(values[n * i // 3:n * (i + 1) // 3]) for i in range(3)]
+
+
+def improves(on, off):
+    """세 구간 모두 적용이 나은지. on/off = 같은 날짜 순서의 일손익. 추격금지(손실 방지 장치)는 이 조건만 본다."""
+    return len(on) >= MIN_DAYS and all(a - b > EPS for a, b in zip(thirds(on), thirds(off)))
+
+
+def enough(counts, parts=3):
+    return min(thirds(counts)[:parts]) >= MIN_TRADES
+
+
+def passes(on, off, gap=EPS):
+    """매매옵션 채택: 세 구간 모두 개선되고 적용 손익도 흑자."""
+    return (improves(on, off) and all(a > EPS for a in thirds(on))
+            and all(a - b >= gap for a, b in zip(thirds(on), thirds(off))))
+
+
+def selects(on, off, gap=EPS):
+    """후보 선정: 앞 2/3(전반·중반)만 본다."""
+    return len(on) >= MIN_DAYS and all(a - b >= gap and a > EPS for a, b in zip(thirds(on)[:2], thirds(off)[:2]))
+
+
+def same(on, off):
+    """모든 날의 손익이 같다 = 옵션이 아무 영향도 없었다."""
+    return all(abs(a - b) <= EPS for a, b in zip(on, off))
+
+
+def _trades(data, key):
+    return [(data["recs"].get(d["date"], {}).get(key) or {}).get("tr", []) for d in data["market"]]
+
+
+def _base(data, key):
+    return [(data["recs"].get(d["date"], {}).get(key) or {}).get("pnl", 0.0) for d in data["market"]]
+
+
+def _run(data, key, opt):
+    """(일손익, 날짜별 거래 수). 미적용(DEFAULT)은 기록된 손익 그대로."""
+    if opt == DEFAULT:
+        return _base(data, key), list(map(len, _trades(data, key)))
+    kept = [filter_day(data["recs"].get(d["date"], {}), key, opt, data["capital"]) for d in data["market"]]
+    return [sum(x[4] for x in t) for t in kept], list(map(len, kept))
+
+
+def _row(name, value, on, off, ok, note=""):
+    return {"name": name, "value": value, "on": thirds(on), "off": thirds(off), "ok": ok, "note": note}
+
+
+def judge(data, key):
+    """한 전략의 옵션을 하나씩 판정하고, 통과한 것만 겹쳐서 채택 조합을 만든다."""
+    off, _ = _run(data, key, DEFAULT)
+    rows, passed = [], []
+    can_count = countable(data["recs"], key)
+    gap = data["capital"] * MIN_GAIN
+    for i, (name, _) in enumerate(GRID):
+        if i == START:
+            continue
+        for v in CHOICES[i]:
+            if v == DEFAULT[i]:
+                continue
+            if i >= PER_TRADE and not can_count:
+                rows.append(_row(name, v, off, off, False, "합산 기록이라 판정 불가"))
+                continue
+            on, n = _run(data, key, DEFAULT[:i] + (v,) + DEFAULT[i + 1:])
+            ok = enough(n) and passes(on, off, gap)
+            note = ("구간 거래 %d건 미만" % MIN_TRADES if not enough(n) else NO_EFFECT if same(on, off)
+                    else "적용해도 적자 구간 있음" if min(thirds(on)) <= EPS
+                    else "" if ok else "개선폭 부족")
+            rows.append(_row(name, v, on, off, ok, note))
+            if enough(n, 2) and selects(on, off, gap):
+                passed.append((sum(thirds(on)[:2]) - sum(thirds(off)[:2]), i, v))
+    opt, now = DEFAULT, off
+    for _, i, v in sorted(passed, key=lambda x: -x[0]):
+        if opt[i] != DEFAULT[i]:
+            continue
+        cand = opt[:i] + (v,) + opt[i + 1:]
+        on, n = _run(data, key, cand)
+        if enough(n, 2) and selects(on, off, gap) and sum(thirds(on)[:2]) > sum(thirds(now)[:2]):
+            opt, now = cand, on
+    if opt != DEFAULT and not (enough(_run(data, key, opt)[1]) and passes(now, off, gap)):      # 후반 확인 실패: 다른 후보로 다시 고르지 않는다
+        opt, now = DEFAULT, off
+    for r in rows:          # used = 채택 조합에 실제로 들어간 항목
+        r["used"] = any(r["name"] == n and r["value"] == opt[i] for i, (n, _) in enumerate(GRID))
+    return {"opt": opt, "rows": rows, "on": thirds(now), "off": thirds(off)}
+
+
+def resolve(data, key, saved=None, frozen=None):
+    """(옵션, 출처). 저장값도 기준을 통과해야 적용.
+    frozen = {키: [옵션, 채택 때 마지막 날짜]}. 한 번 채택하면 다시 고르지 않고, 이후 새 날짜로만 확인한다."""
+    pre = ""
+    if saved is not None:
+        saved = tuple(saved)
+        if saved == DEFAULT:
+            return saved, "저장"
+        on, n = _run(data, key, saved)
+        if enough(n) and passes(on, _run(data, key, DEFAULT)[0], data["capital"] * MIN_GAIN):
+            return saved, "저장"
+        pre = "저장값 탈락·"
+    if frozen is not None and key in frozen:
+        opt, since = tuple(frozen[key][0]), frozen[key][1]
+        new = [d for d in data["market"] if d["date"] > since]
+        if len(new) >= MIN_NEW:
+            part = dict(data, market=new)
+            if sum(_run(part, key, opt)[0]) < sum(_run(part, key, DEFAULT)[0]):
+                return DEFAULT, pre + "고정값 새 기간 탈락(%s 채택)" % since
+        return opt, pre + "고정 %s" % since
+    opt = judge(data, key)["opt"]
+    if frozen is not None and opt != DEFAULT:
+        frozen[key] = [list(opt), data["market"][-1]["date"]]
+    return opt, pre + "채택"
+
+
+def chase(on_data, off_data, key):
+    """추격금지 적용/미적용 판정. 한쪽 재현 기록이 없으면 None."""
+    for d in (on_data, off_data):
+        if d is None or not any((d["recs"].get(x["date"], {}).get(key)) for x in d["market"]):
+            return None
+    k = on_data["capital"] / off_data["capital"]
+    on, off = _base(on_data, key), [v * k for v in _base(dict(off_data, market=on_data["market"]), key)]
+    return _row(GATE_CHASE, "적용", on, off, improves(on, off), NO_EFFECT if same(on, off) else "")
+
+
+def opt_label(opt):
+    out = ["%s=%s" % (n, v) for (n, _), v, d in zip(GRID, opt, DEFAULT) if v != d]
+    return ", ".join(out) or "없음"
+
+
+def sheets(on_data, off_data, amount):
+    """[(시트 이름, 탭 구분 글)]: 채택설정, 옵션판정(전 전략 × 전 옵션 × 3구간)."""
+    data = on_data or off_data
+    names = {}
+    for d in (on_data, off_data):
+        for r in (d["rows"] + d.get("night_rows", []) + d.get("hidden_rows", [])) if d else []:
+            names.setdefault(r["key"], r["name"])
+    pick = ["=== 전략별 채택 설정 (매매옵션: 전반·중반으로 선정, 후반 확인, 세 구간 흑자 / 추격금지: 세 구간 개선) · 현재 자료 재판정이라 고정 적용값과 다를 수 있음 ===",
+            "\t".join(["전략", GATE_CHASE, "채택 옵션"] + ["%s %s" % (p, s) for p in PERIODS for s in ("미적용", "적용")])]
+    full = ["=== 옵션별 판정 (%s원 기준) ===" % format(amount, ","),
+            "\t".join(["전략", "추격금지 조건", "옵션", "값"] + ["%s %s" % (p, s) for p in PERIODS for s in ("미적용", "적용", "차이")] + ["판정", "비고"])]
+    num = lambda x: format(round(x), ",")
+
+    def add(name, state, r, k):
+        cells = [num(x * k) for a, b in zip(r["off"], r["on"]) for x in (a, b, b - a)]
+        full.append("\t".join([name, state, r["name"], str(r["value"])] + cells + ["채택" if r.get("used", r["ok"]) else "통과" if r["ok"] else "제외", r["note"]]))
+
+    for key, name in names.items():
+        if key.startswith("M:"):
+            pick.append("\t".join([name, "판정 불가", "판정 불가(거래 기록 없음)"]))
+            continue
+        c = chase(on_data, off_data, key)
+        src, state = (on_data, "적용") if c and c["ok"] else (off_data, "미적용")
+        if c and c["note"] == NO_EFFECT:
+            src, state = on_data, NO_EFFECT
+        if c:
+            add(name, "비교", c, amount / on_data["capital"])
+        else:
+            src = data
+            state = "판정 불가"
+        if not any(_trades(src, key)):
+            pick.append("\t".join([name, state, "판정 불가(거래 기록 없음)"]))
+            continue
+        j = judge(src, key)
+        k = amount / src["capital"]
+        for r in j["rows"]:
+            add(name, state, r, k)
+        pick.append("\t".join([name, state, opt_label(j["opt"])] + [num(x * k) for a, b in zip(j["off"], j["on"]) for x in (a, b)]))
+    return [("채택설정", "\n".join(pick)), ("옵션판정", "\n".join(full))]
+
+
+# ======================================================================
+# 원본: unified.py
+# 메인화면 장중 전략을 실매매(봇) 재현값으로 통합한다. engine.run_backtest(override=...) 입력을 만든다.
+# ======================================================================
+LOCK = threading.Lock()          # trading_bridge.run_all 은 봇 모듈 값을 바꾸므로 한 번에 하나만
+BOT = {"B": "s15", "B-1": "s15a", "B-2": "s15b", "B-3": "s15c", "B-4": "s15d", "A1": "amom_a1", "A2": "amom", "pce": "pce"}
+UNIFIED_CHASE = ("2", "1+2")             # 추격금지를 켠 재현이 필요한 전략
+W = 0.5                          # 전일 조합4개 손실일의 지수/0.2% 비중
+
+
+def run_all(*a, **k):
+    with LOCK:
+        return trading_bridge.run_all(*a, **k)
+
+
+def auto_chase(path, delay, slip, cache_dir=None, progress=None):
+    """전략별 추격금지 자동 판정(전반·중반·후반 모두 ON 이 더 나을 때만 적용). 반환 (해제할 키 집합, {True: ON 재현, False: OFF 재현}). 전체 자료 기간 기준."""
+    delay, slip = min(20, max(0, int(delay))), max(0, int(slip))
+    say = progress or (lambda s: None)
+    runs = {flag: run_all(path, progress=lambda s, f=flag: say("추격금지 %s 비교 · %s" % ("ON" if f else "OFF", s)),
+                          delay=delay, slip=slip, cache_dir=cache_dir, chase=flag) for flag in (True, False)}
+    days = [d["date"] for d in runs[True]["market"]]
+
+    def daily(run, key):
+        return {d: r[key].get("pnl", 0.0) for d, r in run["recs"].items() if key in r}
+
+    keys = {k for r in runs[True]["recs"].values() for k in r} - {"s15"}      # 조합4개 는 하위 전략을 따른다
+    pick = lambda got: [got.get(d, 0.0) for d in days]
+    def drop(on, free):       # 영향이 없는 전략은 해제 목록에 넣지 않는다
+        return not same(on, free) and not improves(on, free)
+
+    off = {k for k in keys if drop(pick(daily(runs[True], k)), pick(daily(runs[False], k)))}
+    try:                                    # 종가 매수 규칙은 봇 재현이 없어 engine 으로 비교
+        raw = engine.load_cached(path, cache_dir=cache_dir, progress=say)
+        res = {flag: engine.run_backtest(raw, ["규칙1", "규칙2"], delay=delay, slip=slip, chase=flag) for flag in (True, False)}
+        for name in ("규칙1", "규칙2"):
+            v = {flag: {d["date"]: d["vals"][name] for d in res[flag]["daily"]} for flag in res}
+            if drop(*([v[f].get(d, 0.0) for d in res[True]["dates"]] for f in (True, False))):
+                off.add("M:" + name)
+    except Exception:
+        traceback.print_exc()
+    return off, runs
+
+
+def build(path, want, delay, slip, chase, cache_dir=None, progress=None, off=(), runs=None, opts=None, apply=False, used=None, frozen=None):
+    """apply=True 일 때만 매매옵션 적용(기본 OFF). opts = 저장한 {봇 전략키: 옵션}, 없으면 채택값. used = 적용한 옵션을 담을 dict.
+    off = 추격금지를 해제할 전략(2·1+2 는 규칙 자체라 제외). want = 필요한 전략 키. 반환 {키: {"pnl","tr","turn": {날짜: 값}}} (100만원 기준)."""
+    delay, slip = min(20, max(0, int(delay))), max(0, int(slip))
+    runs = dict(runs or {})          # 이미 재현한 결과가 있으면 다시 계산하지 않는다
+
+    def get(flag):
+        if flag not in runs:
+            say = (lambda s: progress(("추격금지 " if flag else "") + s)) if progress else None
+            runs[flag] = run_all(path, progress=say, delay=delay, slip=slip, cache_dir=cache_dir, chase=flag)
+        return runs[flag]
+
+    def chosen(r, key):
+        return resolve(r, key, (opts or {}).get(key), frozen) if apply else (DEFAULT, "")
+
+    def take(flag, key, force=None):
+        r = get(flag)
+        if key in r["errors"] or "s15/amom" in r["errors"] and key != "pce":
+            raise ValueError("봇 재현 실패(%s): %s" % (key, r["errors"].get(key) or r["errors"]["s15/amom"]))
+        k = engine.CAPITAL / r["capital"]
+        out = {"pnl": {}, "tr": {}, "turn": {}}
+        opt, src = force or chosen(r, key)
+        if used is not None and (opt != DEFAULT or "탈락" in src):
+            used["s15" if force else key] = (opt, src)
+        for d in r["market"]:
+            rec = r["recs"].get(d["date"], {}).get(key)
+            if rec is None:
+                continue
+            day = d["date"]
+            if opt != DEFAULT:
+                kept = filter_day(r["recs"][day], key, opt, r["capital"])
+                q = sum(t[3] for t in rec.get("tr", []))
+                turn = {"turn": rec["turn"] * (sum(t[3] for t in kept) / q if q else 0.0)} if "turn" in rec else {}
+                rec = dict(rec, tr=kept, pnl=sum(t[4] for t in kept), **turn)
+            w = 0.25 if key == "s15" else 1.0
+            out["pnl"][day] = rec.get("pnl", 0.0) * k
+            out["tr"][day] = [(t[0], t[1], t[2], t[4] * k, w) for t in rec.get("tr", [])]
+            out["turn"][day] = strategy_score.turnover_of(key, [rec])[0]
+        if not out["pnl"]:
+            raise ValueError("봇 재현 결과가 없습니다: %s" % key)
+        return out
+
+    def blend(base, a2):
+        out, prev = {"pnl": {}, "tr": {}, "turn": {}}, None
+        for day in sorted(base["pnl"]):
+            mix = prev is not None and base["pnl"][prev] < 0
+            for f in ("pnl", "turn"):
+                out[f][day] = (1 - W) * base[f][day] + W * a2[f].get(day, 0.0) if mix else base[f][day]
+            out["tr"][day] = base["tr"][day] if not mix else (
+                [(s, i, o, v * (1 - W), w * (1 - W)) for s, i, o, v, w in base["tr"][day]] +
+                [(s, i, o, v * W, w * W) for s, i, o, v, w in a2["tr"].get(day, [])])
+            prev = day
+        return out
+
+    def take_b(flag):
+        """조합4개. 하위 전략 중 추격금지를 해제한 것이 있으면 4개를 각각 설정대로 가져와 1/4 씩 합친다."""
+        legs = ("B-1", "B-2", "B-3", "B-4")
+        if not (flag and set(legs) & set(off)):
+            return take(flag, "s15")
+        whole = chosen(get(flag), "s15")          # 레그를 나눠 가져와도 조합4개 옵션을 따른다
+        parts = [take(n not in off, BOT[n], whole) for n in legs]
+        days = sorted(set.intersection(*(set(p["pnl"]) for p in parts)))
+        return {"pnl": {d: sum(p["pnl"][d] for p in parts) / 4 for d in days},
+                "turn": {d: sum(p["turn"][d] for p in parts) / 4 for d in days},
+                "tr": {d: [(s, i, o, v / 4, w / 4) for p in parts for s, i, o, v, w in p["tr"][d]] for d in days}}
+
+    res = {}
+    for key in want:
+        flag = bool(chase) and key not in off
+        if key == "B":
+            res[key] = take_b(bool(chase))
+        elif key in BOT:
+            res[key] = take(flag, BOT[key])
+        elif key == "2":
+            res[key] = take(True, "s15")
+        elif key in ("1", "1+2"):
+            res[key] = blend(take(True, "s15") if key == "1+2" else take_b(bool(chase)),
+                             take(bool(chase) and "A2" not in off, "amom"))
+    return res
