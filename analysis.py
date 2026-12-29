@@ -339,6 +339,9 @@ def resolve(data, key, saved=None, frozen=None):
         pre = "저장값 탈락·"
     if frozen is not None and key in frozen:
         opt, since = tuple(frozen[key][0]), frozen[key][1]
+        on, n = _run(data, key, opt)          # 고정값도 지금 자료에서 기준을 통과해야 적용
+        if opt != DEFAULT and not (enough(n) and passes(on, _run(data, key, DEFAULT)[0], data["capital"] * MIN_GAIN)):
+            return DEFAULT, pre + "고정값 기준 미달(%s 채택)" % since
         new = [d for d in data["market"] if d["date"] > since]
         if len(new) >= MIN_NEW:
             part = dict(data, market=new)
@@ -358,7 +361,7 @@ def chase(on_data, off_data, key):
             return None
     k = on_data["capital"] / off_data["capital"]
     on, off = _base(on_data, key), [v * k for v in _base(dict(off_data, market=on_data["market"]), key)]
-    return _row(GATE_CHASE, "적용", on, off, improves(on, off), NO_EFFECT if same(on, off) else "")
+    return _row(GATE_CHASE, "적용", on, off, passes(on, off, on_data["capital"] * MIN_GAIN), NO_EFFECT if same(on, off) else "")
 
 
 def opt_label(opt):
@@ -373,7 +376,7 @@ def sheets(on_data, off_data, amount):
     for d in (on_data, off_data):
         for r in (d["rows"] + d.get("night_rows", []) + d.get("hidden_rows", [])) if d else []:
             names.setdefault(r["key"], r["name"])
-    pick = ["=== 전략별 채택 설정 (매매옵션: 전반·중반으로 선정, 후반 확인, 세 구간 흑자 / 추격금지: 세 구간 개선) · 현재 자료 재판정이라 고정 적용값과 다를 수 있음 ===",
+    pick = ["=== 전략별 채택 설정 (매매옵션: 전반·중반으로 선정, 후반 확인, 세 구간 흑자 / 추격금지: 같은 기준) · 현재 자료 재판정이라 고정 적용값과 다를 수 있음 ===",
             "\t".join(["전략", GATE_CHASE, "채택 옵션"] + ["%s %s" % (p, s) for p in PERIODS for s in ("미적용", "적용")])]
     full = ["=== 옵션별 판정 (%s원 기준) ===" % format(amount, ","),
             "\t".join(["전략", "추격금지 조건", "옵션", "값"] + ["%s %s" % (p, s) for p in PERIODS for s in ("미적용", "적용", "차이")] + ["판정", "비고"])]
@@ -435,8 +438,8 @@ def auto_chase(path, delay, slip, cache_dir=None, progress=None):
 
     keys = {k for r in runs[True]["recs"].values() for k in r} - {"s15"}      # 조합4개 는 하위 전략을 따른다
     pick = lambda got: [got.get(d, 0.0) for d in days]
-    def drop(on, free):       # 영향이 없는 전략은 해제 목록에 넣지 않는다
-        return not same(on, free) and not improves(on, free)
+    def drop(on, free, base=runs[True]["capital"]):       # 세 구간 모두 흑자·개선이 아니면 해제
+        return not passes(on, free, base * MIN_GAIN)
 
     off = {k for k in keys if drop(pick(daily(runs[True], k)), pick(daily(runs[False], k)))}
     try:                                    # 종가 매수 규칙은 봇 재현이 없어 engine 으로 비교
@@ -444,7 +447,7 @@ def auto_chase(path, delay, slip, cache_dir=None, progress=None):
         res = {flag: engine.run_backtest(raw, ["규칙1", "규칙2"], delay=delay, slip=slip, chase=flag) for flag in (True, False)}
         for name in ("규칙1", "규칙2"):
             v = {flag: {d["date"]: d["vals"][name] for d in res[flag]["daily"]} for flag in res}
-            if drop(*([v[f].get(d, 0.0) for d in res[True]["dates"]] for f in (True, False))):
+            if drop(*([v[f].get(d, 0.0) for d in res[True]["dates"]] for f in (True, False)), engine.CAPITAL):
                 off.add("M:" + name)
     except Exception:
         traceback.print_exc()

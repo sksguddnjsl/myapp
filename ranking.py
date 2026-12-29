@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """전략 채점·랭킹·합의 화면. 통합: strategy_score.py + trading_rank.py + rank_pick.py + consensus_pick.py"""
+import json
 import re
 import engine
 from itertools import combinations
@@ -65,6 +66,64 @@ def duplicates(keys):
     return aliases(keys) | {k for k, keep in SAME.items() if k in keys and keep in keys}
 
 
+EXCLUDE = set()      # 랭킹 선정에서 뺄 수익일 순위 {1, 2, 3}. 비어 있으면 종전과 같음
+_EXCLUDE_FILE = [None]
+
+
+def drop_days(v, exclude=None):
+    """전략의 일손익에서 EXCLUDE 순위(가장 높은 날=1)의 수익일을 0 으로 바꾼다. 손실일·0 인 날은 빼지 않는다."""
+    exclude = EXCLUDE if exclude is None else exclude
+    if not exclude:
+        return v
+    order = sorted(range(len(v)), key=lambda i: v[i], reverse=True)
+    out = {order[r - 1] for r in exclude if r <= len(order) and v[order[r - 1]] > 0}
+    return tuple(0.0 if i in out else x for i, x in enumerate(v))
+
+
+def exclude_note():
+    return "수익 %s위 날 제외" % "·".join(map(str, sorted(EXCLUDE))) if EXCLUDE else ""
+
+
+def exclude_load(folder):
+    _EXCLUDE_FILE[0] = os.path.join(folder, "rank_exclude.json")
+    try:
+        with open(_EXCLUDE_FILE[0], encoding="utf-8") as fp:
+            saved = json.load(fp)
+        EXCLUDE.clear()
+        EXCLUDE.update(r for r in saved if r in (1, 2, 3))
+    except FileNotFoundError:
+        pass
+    except Exception:
+        traceback.print_exc()
+
+
+def exclude_toggle(rank):
+    EXCLUDE.symmetric_difference_update({rank})
+    if _EXCLUDE_FILE[0]:
+        try:
+            with open(_EXCLUDE_FILE[0], "w", encoding="utf-8") as fp:
+                json.dump(sorted(EXCLUDE), fp)
+        except Exception:
+            traceback.print_exc()
+
+
+def exclude_chips(ui, root, redraw):
+    """랭킹 화면의 제외 선택 버튼 3개(각각 켜고 끔)."""
+    dp, sp = ui["dp"], ui["sp"]
+    root.add_widget(ui["_text"]("수익 높은 날 제외 (선택)", 14, ui["C_GOLD"], bold=True, h=24))
+    box = ui["BoxLayout"](size_hint_y=None, height=dp(40), spacing=dp(6))
+    for rank, label in ((1, "1위 날"), (2, "2위 날"), (3, "3위 날")):
+        on = rank in EXCLUDE
+        b = ui["_btn"](label + (" 제외 ✓" if on else " 제외"), ui["C_BLUE"] if on else ui["C_BTN"], radius=10, font_size=sp(13))
+        b.color = ui["C_ON"] if on else ui["C_TEXT"]
+        b.bind(on_release=lambda w, r=rank: (exclude_toggle(r), redraw()))
+        box.add_widget(b)
+    root.add_widget(box)
+    if EXCLUDE:
+        root.add_widget(ui["_wrap"]("전략마다 자기 " + exclude_note() + " 후 순위를 정합니다. 점수·상승하락 순위의 수치는 제외 반영값, 확인 구간·성과표는 실제 손익입니다.",
+                                    11, ui["C_MUTED"]))
+
+
 def _clip(x):
     return min(max(x, 0.0), 1.0)
 
@@ -127,11 +186,12 @@ def score_all(data):
             continue
         turn = sum(turnover_of(key, recs))
         same.setdefault(v, []).append((r["name"], turn))
-    top = max((sum(v) for v in same), default=0.0)
-    weak = max((weak_side(v, ups) for v in same), default=0.0)
-    third = max((weak_third(v) for v in same), default=0.0)
+    same = [(drop_days(v), items) for v, items in same.items()]      # 중복 판정은 원래 손익, 채점은 제외 반영
+    top = max((sum(v) for v, _ in same), default=0.0)
+    weak = max((weak_side(v, ups) for v, _ in same), default=0.0)
+    third = max((weak_third(v) for v, _ in same), default=0.0)
     out = []
-    for v, items in same.items():
+    for v, items in same:
         s = score_one(list(v), ups, items[0][1] or None, data["capital"], top, weak, third)
         s["name"] = items[0][0] + (" 외%d" % (len(items) - 1) if len(items) > 1 else "")
         out.append(s)
@@ -231,13 +291,14 @@ def _score(mode, v, ups):
         return (sum(down), total)
     return (min(sum(up) / max(len(up), 1), sum(down) / max(len(down), 1)), total)     # 양방향 = 약한 쪽 일평균
 
-def keep_analyze(dates, series, size, mode, top=TOP):
+def keep_analyze(dates, series, size, mode, top=TOP, exclude=None):
     """구간은 최신일 기준으로 끊고 남는 앞 날짜는 뺀다. 이익이 난 전략만 순위에 든다."""
     spans = [(i, i + size) for i in range(len(dates) % size, len(dates), size)]
     picks = []
     for a, b in spans:
-        ok = [n for n, v in series.items() if _good(mode, v[a:b], UPS[a:b])]
-        picks.append(sorted(ok, key=lambda n: _score(mode, series[n][a:b], UPS[a:b]), reverse=True)[:top])
+        part = {n: drop_days(tuple(v[:b]), exclude)[a:b] for n, v in series.items()}
+        ok = [n for n, v in part.items() if _good(mode, v, UPS[a:b])]
+        picks.append(sorted(ok, key=lambda n: _score(mode, part[n], UPS[a:b]), reverse=True)[:top])
     keep, nxt, base = [], [], []
     for i in range(len(spans) - 1):
         a, b = spans[i + 1]
@@ -273,9 +334,14 @@ def steady(dates, series, size, mode, top=TOP, best=None, holdout=True):
     end = spans[nsel - 1][1]
     sel = {m: v[:end] for m, v in series.items()}
     cand = [r[0] for r in keep_analyze(dates[:end], sel, size, mode, top)["rows"] if r[1] >= 2][:pool]
+    picked = {m: drop_days(tuple(v)) for m, v in sel.items()}
+    def seen(m, v, i):                       # i 번째 구간 판정에 쓰는 값
+        a, b = spans[i]
+        return (picked[m] if i < nsel else v)[a:b]
     thr = []
-    for a, b in spans:
-        sc = sorted((_score(mode, v[a:b], UPS[a:b]) for v in series.values() if _good(mode, v[a:b], UPS[a:b])), reverse=True)
+    for i, (a, b) in enumerate(spans):
+        vals = [seen(m, v, i) for m, v in series.items()]
+        sc = sorted((_score(mode, v, UPS[a:b]) for v in vals if _good(mode, v, UPS[a:b])), reverse=True)
         thr.append(sc[:top][-1] if sc else None)
     near = {frozenset(p) for p in combinations(cand, 2)
             if sum(x == y for x, y in zip(sel[p[0]], sel[p[1]])) >= 0.8 * end}       # 거의 같은 전략끼리는 묶지 않는다
@@ -296,14 +362,16 @@ def steady(dates, series, size, mode, top=TOP, best=None, holdout=True):
             if any(frozenset(p) in near for p in combinations(c, 2)):
                 continue
             v = [sum(x) / n for x in zip(*(series[m] for m in c))]
-            hit = [t is not None and _good(mode, v[a:b], UPS[a:b]) and _score(mode, v[a:b], UPS[a:b]) >= t for (a, b), t in zip(spans, thr)]
-            if _stat(v[:end])[0] <= 0 or not _good(mode, v[:end], UPS[:end]):
+            chosen = [sum(x) / n for x in zip(*(picked[m] for m in c))]
+            judged = [(chosen if i < nsel else v)[a:b] for i, (a, b) in enumerate(spans)]
+            hit = [t is not None and _good(mode, w, UPS[a:b]) and _score(mode, w, UPS[a:b]) >= t for w, (a, b), t in zip(judged, spans, thr)]
+            if _stat(chosen)[0] <= 0 or not _good(mode, chosen, UPS[:end]):
                 continue
             total, mdd = _stat(v)
             later = hit[nsel:] or hit
             out.append({"names": c, "rate": sum(later) / len(later), "sel_rate": sum(hit[:nsel]) / nsel,
                         "oos": nsel < len(spans), "now": streak(hit), "total": total, "mdd": mdd, "hit": hit, "v": v,
-                        "key": (sum(hit[:nsel]) / nsel, streak(hit[:nsel]), _score(mode, v[:end], UPS[:end]))})
+                        "key": (sum(hit[:nsel]) / nsel, streak(hit[:nsel]), _score(mode, chosen, UPS[:end]))})
     out.sort(key=lambda x: x["key"], reverse=True)          # 확인 구간 성적은 정렬에 쓰지 않는다
     return out[:best]
 
@@ -380,6 +448,7 @@ def side_rank(data, series, side):
     n_down = len(ups) - n_up
     rows = []
     for n, v in _merge_twins(series).items():
+        v = drop_days(v)
         up = sum(x for x, u in zip(v, ups) if u)
         down = sum(x for x, u in zip(v, ups) if not u)
         total, mdd = _stat(v)
@@ -438,7 +507,8 @@ def review_parts(data, hidden=(), amount=None):
             same.setdefault(v, []).append(r["name"])
         else:
             idle.append(r["name"])
-    out = ["=== 전략 정리 (%d일 · 금액 기준 %s원) ===" % (len(dates), format(round(data["capital"] * k), ",")), "[손익이 완전히 같은 전략]"]
+    out = ["=== 전략 정리 (%d일 · 금액 기준 %s원) ===" % (len(dates), format(round(data["capital"] * k), ",")), "[랭킹 제외 옵션] " + (exclude_note() or "없음"),
+           "[손익이 완전히 같은 전략]"]
     out += [" = ".join(n) for n in same.values() if len(n) > 1] or ["없음"]
     out += ["[손익이 전혀 없는 전략] " + (", ".join(idle) or "없음"),
             "[목록에서 숨긴 전략] " + (", ".join(sorted(set(hidden) | duplicates([r["key"] for r in data["rows"]]))) or "없음")]
@@ -452,6 +522,7 @@ def review(data, hidden=(), amount=None):
 
 # ---------------------------------------------------------------- 화면 (ui = main.py 의 globals())
 def keep_build(app, ui):
+    exclude_load(app.user_data_dir)
     scr = ui["Screen"](name="rank")
     scroll = ui["ScrollView"](do_scroll_x=False, bar_width=0)
     root = ui["_column"](padding=[ui["dp"](16)] * 4, spacing=10)
@@ -488,6 +559,7 @@ def keep_build(app, ui):
         b = btn("엑셀 저장", ui["C_BTN"], radius=10, font_size=sp(13))
         b.bind(on_release=lambda *_: save())
         root.children[0].add_widget(b)          # TOP 5 · TOP 10 옆
+        exclude_chips(ui, root, draw)
         if not app.trade_res:
             root.add_widget(wrap("전체전략 화면에서 먼저 실행해 주세요.", 13, ui["C_MUTED"]))
             return
@@ -555,9 +627,10 @@ def pick_analyze(data, k, top):
     series, ups = _merge_twins(series), list(UPS)
     keys = {r["name"]: r["key"] for r in data["rows"] + data.get("hidden_rows", [])}
     ranks, leaders = {}, {}
+    scoring = {n: drop_days(v) for n, v in series.items()}
     for label, mode in zip(SHORT, MODES):
-        order = sorted((n for n, v in series.items() if _good(mode, v, ups)),
-                       key=lambda n: _score(mode, series[n], ups), reverse=True)
+        order = sorted((n for n, v in scoring.items() if _good(mode, v, ups)),
+                       key=lambda n: _score(mode, scoring[n], ups), reverse=True)
         leaders[mode] = order[0] if order else None
         for i, n in enumerate(order[:top], 1):
             ranks.setdefault(n, {})[label] = i
@@ -568,8 +641,9 @@ def pick_analyze(data, k, top):
             ranks.setdefault(names[base(s["name"])], {})["점수"] = i
     n = len(dates)
     cut = n * 2 // 3 if n >= 9 else n
-    cand = [m for m, v in series.items() if not base(m).startswith("최적") and passed(v[:cut], ups[:cut])]
-    met = {m: stat(series[m][:cut], ups[:cut]) for m in cand}
+    early = {m: drop_days(tuple(v[:cut])) for m, v in series.items()}      # 확인 구간은 제외일 결정에 쓰지 않는다
+    cand = [m for m, v in early.items() if not base(m).startswith("최적") and passed(v, ups[:cut])]
+    met = {m: stat(early[m], ups[:cut]) for m in cand}
     pts = {m: sum(25.0 * sum(met[o][i] < met[m][i] for o in cand) / max(len(cand) - 1, 1) for i in range(4)) for m in cand}
     final = sorted(cand, key=lambda m: (pts[m], met[m][0]), reverse=True)
     members = sorted(ranks, key=lambda m: (-len(ranks[m]), min(ranks[m].values()), -sum(series[m])))
@@ -670,6 +744,7 @@ def make_html(a, data, k, top, cond):
 
 
 def pick_build(app, ui):
+    exclude_load(app.user_data_dir)
     scr = ui["Screen"](name="rankpick")
     scroll = ui["ScrollView"](do_scroll_x=False, bar_width=0)
     root = ui["_column"](padding=[ui["dp"](16)] * 4, spacing=10)
@@ -742,6 +817,7 @@ def pick_build(app, ui):
         for t in TOPS:
             button(bar, "TOP %d" % t, ui["C_BLUE"] if t == state["top"] else ui["C_BTN"],
                    lambda t=t: (state.update(top=t), draw()))
+        exclude_chips(ui, root, draw)
         if not app.trade_res:
             root.add_widget(wrap("전체전략 화면에서 먼저 실행해 주세요.", 13, ui["C_MUTED"]))
             return
@@ -890,7 +966,7 @@ def choose(order, keys, top):
     return group
 
 
-def compare(data, res, amount, top):
+def compare(data, res, amount, top, exclude=None):
     """[dict(size, mode, on, off, on_mdd, off_mdd, count, blocks, next)] (손익 단위 원)"""
     dates, series = series_of(data, amount / data["capital"])
     series = _merge_twins(series)
@@ -899,7 +975,7 @@ def compare(data, res, amount, top):
     px, cache, out = res.get("px") or {}, {}, []
     for size in SIZES:
         for mode in MODES:
-            r = keep_analyze(dates, series, size, mode, max(len(series), 1))
+            r = keep_analyze(dates, series, size, mode, max(len(series), 1), exclude)
             start = len(dates) % size
             on, off, blocks, count = [], [], [], 0
             for b in range(1, len(r["spans"])):
@@ -980,7 +1056,7 @@ def agree_build(app, ui):
         if not res:
             root.add_widget(wrap("전체전략 화면에서 먼저 실행해 주세요.", 13, ui["C_MUTED"]))
             return
-        key = (id(res), app.trade_amount, state["top"])
+        key = (id(res), app.trade_amount, state["top"], tuple(sorted(EXCLUDE)))
         if state["key"] != key:
             if not state["busy"]:
                 start(key, res, res.get("all", res), app.trade_amount, state["top"])

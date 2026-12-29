@@ -2151,6 +2151,7 @@ def _default_strategy_settings() -> dict:
             # ⭐ 2026-12-12 신규: A 모멘텀 전환 사용 여부(mode == "amom" 에서 파생) + 파라미터(기본 A2) / 조합4개 선택 옵션 ①+②(기본 꺼짐)
             "amom_enabled": False,
             "amom_params": dict(AMOM_PARAMS_DEFAULT),
+            "amom_chase": True,      # 2026-12-29: 추격금지(세 구간 모두 흑자·개선된 경우만 기본 적용)
             "s15_opts": dict(S15_OPTS_DEFAULT),
             # ⭐ 2026-10-24 신규: V(H9청산/H11컷) 사용 여부 - mode == "vh9"/"vh11"에서 파생
             "vh9_enabled": False,
@@ -2313,6 +2314,8 @@ def _sanitize_strategy_settings(raw) -> dict:
     out["a7a_enabled"] = (STRATEGY_MODE_A7A in out["modes"])
     out["s15_enabled"] = (STRATEGY_MODE_S15 in out["modes"])
     out["amom_enabled"] = (STRATEGY_MODE_AMOM in out["modes"])
+    if isinstance(raw.get("amom_chase"), bool):
+        out["amom_chase"] = raw["amom_chase"]
     out["amom_params"] = _sanitize_amom_params(raw.get("amom_params"))      # ⭐ 2026-12-12
     out["s15_opts"] = _sanitize_s15_opts(raw.get("s15_opts"))               # ⭐ 2026-12-12
     for _k in V_VARIANTS:                      # vh9/vh11 + 2026-10-24 신규 7종(mode == 키)
@@ -3572,6 +3575,24 @@ def _amount_to_qty(amount: float, price: float) -> int:
     return max(1, int(float(amount) / float(price) + 0.5 + 1e-9))
 
 
+# 실매매·가상매매 공통 투자금(전략 1개의 1회 진입 금액, 원). 0 이면 종전 고정수량 방식.
+INVEST_KRW = 1_000_000
+MAX_ENTRY_MULT = 2        # 배수 전략도 전략 1개의 보유 원가는 INVEST_KRW x 이 값까지
+
+
+def _invest_qty(symbol: str) -> int:
+    """INVEST_KRW 를 넘지 않는 수량(내림). 가격은 하루 동안 고정한 기준가, 없으면 최근 1분 표본. 가격을 모르면 0."""
+    field, sample = ("kospi200", "k200") if symbol == KOSPI200_SYMBOL else ("inverse", "inv")
+    px = _virtual_ref_prices().get(field)
+    if not px:
+        try:
+            pts = _load_similarity_history(datetime.now(KST).date().isoformat()).get("points") or []
+            px = next((float(p[sample]) for p in reversed(pts) if p.get(sample)), None)
+        except Exception as e:
+            logger.warning(f"[투자금] 가격 조회 실패: {e}")
+    return int(INVEST_KRW // float(px)) if px and float(px) > 0 else 0
+
+
 def _virtual_ref_prices() -> dict:
     """오늘의 기준가({"kospi200","inverse"}). 오늘 처음 가격이 잡힌 값을 하루 동안 고정하고, 재시작해도 같은 값을 쓰게 파일에 저장한다."""
     today = datetime.now(KST).date().isoformat()
@@ -3605,6 +3626,8 @@ def _virtual_ref_prices() -> dict:
 def get_virtual_qty(symbol: str) -> int:
     """가상(측정만) 전략의 수량. KODEX200 은 고정수량, 인버스는 (고정수량 x KODEX200 기준가)에 맞춰 반올림(최소 1주). 기준가를 모르면 고정수량."""
     fixed = int(VIRTUAL_TRADE_QTY.get(symbol, TRADE_QTY_FALLBACK.get(symbol, 0)))
+    if INVEST_KRW > 0:
+        return _invest_qty(symbol)
     if not VIRTUAL_AMOUNT_QTY_ENABLED or symbol != INVERSE_SYMBOL:
         return fixed
     try:
@@ -3747,6 +3770,8 @@ def get_trade_qty(symbol: str, force: bool = False, key: Optional[str] = None) -
     """
     if VIRTUAL_FIXED_QTY_ENABLED and _virt_on():
         return get_virtual_qty(symbol)
+    if INVEST_KRW > 0:                       # 대시보드 고정수량 대신 금액 기준
+        return _invest_qty(symbol)
     now = time.time()
     if not force and _trade_qty_cache["value"] is not None \
             and (now - _trade_qty_cache["ts"]) < TRADE_QTY_CACHE_TTL_SEC:
@@ -7030,7 +7055,7 @@ def _ledger_sell(ledger: dict, key: str, sym_key: str, qty: int, price: float) -
         st["losses"] += 1
     if realized < 0:
         _risk_note_loss_exit(key, sym_key)          # ⭐ 2026-11-11: 손실 청산 후 같은 방향 재진입금지(위험관리)
-    _risk_note_sell(key, sym_key, realized, pos["qty"] <= 0)      # ⭐ 2026-11-11: 연속 손실 청산 집계(위험관리)
+    _risk_note_sell(key, sym_key, realized, pos["qty"] <= 0, avg * q)      # ⭐ 2026-11-11: 연속 손실 청산 집계(위험관리)
     return realized
 
 
@@ -8071,6 +8096,8 @@ def _rb_run(points: list, tss: list, slots: list, halts: list, hists: list, need
         if _rb_in_halt(halts, slot):
             continue
         tgt = target(slot)
+        if len(hists) >= 3 and _cons_vetoed(target, points, slot, tgt):
+            tgt = 0
         if tgt == 0:
             if pos:
                 tr = _rb_close(points, tss, pos, slot)
@@ -8088,7 +8115,8 @@ def _rb_run(points: list, tss: list, slots: list, halts: list, hists: list, need
                 continue
             trades.append(tr)
             pos = None
-        pos = _rb_open(points, tss, slot, tgt, _rb_mult_at(hists[0], slot) if use_mult else 1.0)
+        if not _flow_same(points, slot):
+            pos = _rb_open(points, tss, slot, tgt, _rb_mult_at(hists[0], slot) if use_mult else 1.0)
     if pos:
         tr = _rb_close(points, tss, pos, _secs(RB_FINAL_CLOSE), final=True)
         if tr:
@@ -8133,7 +8161,7 @@ def _rb_run_changes(points: list, tss: list, halts: list, hist: list, spec: Opti
         want = int(full["qty"] * m + 0.5 + 1e-9) if sized else full["qty"]
         unit = full["cost"] / full["qty"]
         if not pos:
-            if want > 0 and not blocked(t):
+            if want > 0 and not blocked(t) and not _flow_same(points, t):
                 pos = dict(full, qty=want, cost=want * unit)
             continue
         diff = want - pos["qty"]
@@ -8372,6 +8400,8 @@ def _rb_cons_risk(points: list, tss: list, slots: list, halts: list, hists: list
             done, last_tot = True, realized
             continue
         tg = target(t)
+        if len(hists) >= 3 and _cons_vetoed(target, points, t, tg):
+            tg = 0
         if tg == 0:
             if pos and minhold and (t - ent_t) < int(minhold) * 60:
                 continue                                         # 최소 보유 시간 안: 합의 소멸 청산 보류
@@ -8391,6 +8421,13 @@ def _rb_cons_risk(points: list, tss: list, slots: list, halts: list, hists: list
         if tg != (pos["dir"] if pos else 0):
             if reent and tg == ban_dir and t < ban_until:
                 continue                                         # 재진입 금지 구간
+            if _flow_same(points, t):                            # 필터1: 신규 진입만 건너뛴다(반대 보유분은 청산)
+                if pos:
+                    pnl = cpnl(t)
+                    realized += pnl
+                    cmds.append((t, 0, 1.0))
+                    pos = None
+                continue
             npos = _rb_open(points, tss, t, tg, 1.0)
             if npos is None:
                 continue
@@ -9023,10 +9060,30 @@ def _total_exposure_krw(kis, ledger: dict, fallback_px: float) -> float:
     return exposure
 
 
-def _clamp_buy_qty(kis, symbol: str, qty: int, name: str, ledger: Optional[dict] = None) -> int:
+def _cap_by_amount(kis, symbol: str, qty: int, name: str, ledger: Optional[dict], key: Optional[str]) -> int:
+    """기준가로 정한 수량을 현재가에 맞춰 줄인다: 보유 원가 + 이번 매수액 <= 목표수량 x 기준가. 매수만 줄이고 매도는 하지 않는다."""
+    if INVEST_KRW <= 0 or qty <= 0:
+        return qty
+    sym_key = "kospi200" if symbol == KOSPI200_SYMBOL else "inverse"
+    px = _virtual_price(kis, symbol)
+    if not px:
+        logger.warning(f"[{name}] {symbol} 현재가를 알 수 없어 투자금 한도 확인 불가 - 매수 보류")
+        return 0
+    ref = _virtual_ref_prices().get(sym_key) or px
+    pos = ((ledger or {}).get("strategies", {}).get(key) or {}).get(sym_key) or {}
+    held, cost = pos.get("qty") or 0, pos.get("cost") or 0.0
+    room = min((held + qty) * ref, INVEST_KRW * MAX_ENTRY_MULT) - cost
+    cap = max(min(qty, int(room // px)), 0)
+    if cap < qty:
+        logger.info(f"[{name}] {symbol} 현재가 {px:,.0f}원 기준 투자금 한도 - {qty}주 → {cap}주")
+    return cap
+
+
+def _clamp_buy_qty(kis, symbol: str, qty: int, name: str, ledger: Optional[dict] = None, key: Optional[str] = None) -> int:
     """주문 전에 (1) 전 전략 합계 보유금액 한도(MAX_TOTAL_POSITION_KRW) (2) 매수가능 수량을 확인해
     넘치면 줄이고(0이면 건너뛰고) 알림을 보낸다. 조회 실패 시에는 원래 수량으로 진행한다.
     ⭐ v5.25: 한도 계산은 종목별 현재가 + 미확정/접수 불명 매수 + 원장 밖 계좌 보유분 포함(_total_exposure_krw)."""
+    qty = _cap_by_amount(kis, symbol, qty, name, ledger, key)
     if qty <= 0 or _virt_on():
         return qty
     if MAX_TOTAL_POSITION_KRW > 0 and ledger is not None:
@@ -9266,7 +9323,7 @@ def _run_strategy_trade(kis, key: str, direction: str, prev_value, current_value
         if _rr:
             logger.info(f"{tag} {_rr} - {symbol} 매수 건너뜀")
             return True
-        qty = _clamp_buy_qty(kis, symbol, qty, name, ledger)
+        qty = _clamp_buy_qty(kis, symbol, qty, name, ledger, key)
         if qty <= 0:
             return True
         res: dict = {}
@@ -9286,6 +9343,9 @@ def _run_strategy_trade(kis, key: str, direction: str, prev_value, current_value
         return False
 
     def rebalance(symbol: str, sym_key: str, target: int, suffix: str) -> bool:
+        if target <= 0:
+            logger.warning(f"{tag} {suffix} 목표수량 0(가격 미확인) - 수량 조정 건너뜀")
+            return True
         cur = own_qty(sym_key)
         if cur == target:
             logger.info(f"[{name}] {suffix} 이미 목표 {target}주 보유 - 주문 없음")
@@ -9498,6 +9558,8 @@ def _compute_consensus_signal(signals: dict, allowed_keys=None) -> Optional[str]
     return None
 
 
+_majority_state: dict = {}      # 다수결 합의가 생긴 시점의 필터2 판정
+
 def _handle_consensus_trade(kis, signals: dict, cfg: dict, trading_on: bool, can_trade: bool,
                              pending_n: int, today_str: str, allowed_keys=None) -> None:
     """"매매 방식=다수결" 모드 처리. 개인/외국인/기관 개별 원장과 별개인 CONSENSUS_KEY
@@ -9511,6 +9573,7 @@ def _handle_consensus_trade(kis, signals: dict, cfg: dict, trading_on: bool, can
         for k in VOTER_KEYS)
     direction = _compute_consensus_signal(signals, allowed_keys)
     if direction is None:
+        _majority_state.clear()
         logger.info(f"[{name}] 방향 엇갈림/기준값 부족({vote_desc}) - 매매 없음")
         return
     if not trading_on:
@@ -9520,6 +9583,16 @@ def _handle_consensus_trade(kis, signals: dict, cfg: dict, trading_on: bool, can
         logger.warning(f"[{name}] {'미확정 주문 대기 중' if pending_n else '원장 대조 실패/불일치'} - 신규 매매 건너뜀")
         return
     sell_only = False
+    if FILTER_CONS_IDX:
+        if _majority_state.get("key") != (today_str, direction):       # 합의가 새로 생김
+            now = datetime.now(KST)
+            pts = _load_similarity_history(today_str).get("points") or []
+            buys_up = (direction == "up") == (cfg["consensus_direction"] == TRADE_DIRECTION_FOLLOW)
+            _majority_state.update(key=(today_str, direction), veto=_idx_against(
+                pts, now.hour * 3600 + now.minute * 60 + now.second, 1 if buys_up else -1))
+        if _majority_state.get("veto"):
+            logger.info(f"[{name}] 합의 발생 시 30분 지수가 반대 - 신규 진입 금지(반대 보유분 청산만)")
+            sell_only = True
     if _loss_limit_strategy() > 0:
         pnl = _strategy_pnl(_load_strategy_ledger(), CONSENSUS_KEY)
         if pnl <= -_loss_limit_strategy():
@@ -9748,7 +9821,7 @@ def _handle_idx_momentum_trade(kis, index_value, cfg: dict, state: dict, trading
                 _loss_alerted.add(sig_k)
                 notify_alert("warning", f"{name} 전략 당일 손실 한도 도달({pnl:,.0f}원) - 신규 매매 중지")
         else:
-            target = _clamp_buy_qty(kis, INVERSE_SYMBOL, get_trade_qty(INVERSE_SYMBOL, key=IDX_MOMENTUM_KEY), name, ledger)
+            target = _clamp_buy_qty(kis, INVERSE_SYMBOL, get_trade_qty(INVERSE_SYMBOL, key=IDX_MOMENTUM_KEY), name, ledger, IDX_MOMENTUM_KEY)
             if target > 0:
                 logger.info(f"[{name}] 저점 {day_low:.2f} 대비 +{entry_pct:.2f}% 상승({index_value:.2f}) - 인버스 {target}주 진입")
                 res: dict = {}
@@ -10166,7 +10239,7 @@ def _b8b_open(kis, d: int, why: str, key: str = B8B_KEY, qty_mult: float = 1) ->
             logger.info(f"[{name}] {symbol} 고정수량 {_base_qty}주 x{float(qty_mult):g} 가 1주 미만 - 진입 건너뜀(XF_CUT_QTY_MODE=skip)")
             return False
         logger.info(f"[{name}] {symbol} 배수 x{float(qty_mult):g} 적용 - 주문수량 {qty}주(고정수량 {_base_qty}주, 방식 {XF_CUT_QTY_MODE}, 매수가능수량에 따라 줄 수 있음)")
-    qty = _clamp_buy_qty(kis, symbol, qty, name, ledger)
+    qty = _clamp_buy_qty(kis, symbol, qty, name, ledger, key)
     if qty <= 0:
         return False
     res: dict = {}
@@ -11087,6 +11160,9 @@ def _risk_read_state(today_str: str, path: str) -> dict:
                         for k, lst in raw["entries"].items():
                             if k in ALL_LEDGER_KEYS and isinstance(lst, list):
                                 st["entries"][k] = [int(x) for x in lst if isinstance(x, int) and not isinstance(x, bool) and x in (1, -1)]
+                    for f in ("done", "acc_cost"):      # 채택 옵션 판정용(재시작해도 유지)
+                        if isinstance(raw.get(f), dict):
+                            st[f] = raw[f]
         except Exception as e:
             logger.warning(f"[위험관리] 상태 파일 읽기 실패(오늘 중지/재진입금지 목록 없이 시작): {e}")
         return st
@@ -11146,9 +11222,140 @@ def _entry_limit_block_reason(key: str, d: int, st: dict, topup: bool = False) -
 _risk_fail_alerted = set()
 
 
+ADOPTED_OPTS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adopted_options.json")
+
+
+def _adopted_opts() -> dict:
+    """python checks.py adopt 가 만든 채택 결과. 파일이 없으면 제한 없음, 손상되면 예외(호출부에서 신규 진입 차단)."""
+    if not os.path.exists(ADOPTED_OPTS_FILE):
+        return {}
+    with open(ADOPTED_OPTS_FILE, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _amom_chase_adopted() -> bool:
+    try:
+        return _adopted_opts().get("amom_chase", False) is True      # 판정 통과 기록이 있을 때만(다른 전략과 동일)
+    except Exception as e:
+        logger.warning(f"[채택옵션] 파일 읽기 실패 - 추격금지는 켠 채로 둡니다: {e}")
+        return True
+
+
+def _adopted_chase(key: str) -> bool:
+    try:
+        return key in (_adopted_opts().get("chase") or [])
+    except Exception as e:
+        logger.warning(f"[채택옵션] 파일 읽기 실패 - 추격금지는 켠 채로 둡니다: {e}")
+        return True
+
+
+def _chase_now() -> bool:
+    """지수가 당일 첫 값보다 100bp 이상 올라 있는지(재현의 추격금지와 같은 기준)."""
+    pts = _load_similarity_history(datetime.now(KST).date().isoformat()).get("points") or []
+    xs = [float(p["idx"]) for p in pts if p.get("idx")]
+    return bool(xs) and (xs[-1] / xs[0] - 1.0) * 10000.0 >= 100.0 - 1e-9
+
+
+def _adopted_block_reason(key: str, d: int, hhmm: str, entries, done=None) -> Optional[str]:
+    """전략별 채택 옵션 전체(실매매·가상매매 공통). opt 순서는 analysis.GRID 와 같다.
+    done = 오늘 청산 완료 거래 [방향, 손익원, 원가원, 청산 "HH:MM"] (청산 순)."""
+    data = _adopted_opts()
+    # amom·조합4개 레그는 신호 단계에서 추격금지를 적용하므로 여기서는 제외
+    if d > 0 and key not in (AMOM_KEY, S15M_KEY) + S15_B_LEG_KEYS and key in (data.get("chase") or []) and _chase_now():
+        return "채택 옵션: 추격금지(지수 +1% 이상)"
+    opt = (data.get("strategies") or {}).get(key)
+    if not opt:
+        return None
+    side, start, end, most = opt[:4]
+    if side != "양방향" and (d > 0) != (side == "KODEX200만"):
+        return f"채택 옵션: {side}"
+    if (start and hhmm < start) or (end and hhmm >= end):
+        return f"채택 옵션: 신규 진입 시간({start or '처음'}~{end or '끝'}) 밖"
+    if most and len(entries or []) >= most:
+        return f"채택 옵션: 하루 {most}회 매수 완료"
+    stop, streak, wait = (list(opt[4:7]) + [None] * 3)[:3]
+    done = done or []
+    mins = lambda s: int(s[:2]) * 60 + int(s[3:5])
+    if stop and done and sum(x[1] for x in done) <= -max(x[2] for x in done) * stop / 100:
+        return f"채택 옵션: 일 손실 {stop}% 도달"
+    if streak and any(all(x[1] < 0 for x in done[i:i + streak]) for i in range(len(done) - streak + 1)):
+        return f"채택 옵션: 연속 손실 {streak}회"
+    if wait and any(x[1] < 0 and x[0] == d and mins(hhmm) - mins(x[3]) < wait for x in done):
+        return f"채택 옵션: 손실 후 {wait}분 재진입금지"
+    return None
+
+
+FILTER_FLOW_SAME = True      # 필터1: 개인 수급과 지수가 같은 방향이면 신규 진입 건너뜀
+FILTER_CONS_IDX = True       # 필터2: 3개 이상 조합의 합의가 새로 생길 때 지수가 반대로 갔으면 진입 금지
+FILTER_WINDOW_SEC = 30 * 60
+
+
+def _win_change(points: list, t: int, field: str) -> Optional[float]:
+    """t 까지 최근 FILTER_WINDOW_SEC 동안의 field 증감. 창 시작 전 표본이 없으면 당일 첫 값 기준. 자료가 없으면 None."""
+    base = first = now = None
+    for p in points:
+        v = p.get(field)
+        if v is None or (field == "idx" and not v):
+            continue
+        ts = _secs(p["t"])
+        if ts > t:
+            break
+        first = v if first is None else first
+        if ts <= t - FILTER_WINDOW_SEC:
+            base = v
+        now = v
+    return None if now is None else float(now) - float(first if base is None else base)
+
+
+def _flow_same(points: list, t: int) -> bool:
+    """필터1: 개인 누적 순매수 증감과 지수 증감의 부호가 같으면 True."""
+    if not FILTER_FLOW_SAME:
+        return False
+    p, x = _win_change(points, t, "prsn"), _win_change(points, t, "idx")
+    return p is not None and x is not None and p * x > 0
+
+
+def _idx_against(points: list, t: int, d: int) -> bool:
+    x = _win_change(points, t, "idx")
+    return x is not None and x * d < 0
+
+
+def _cons_vetoed(target, points: list, t: int, d: int) -> bool:
+    """필터2: target(시각) 이 d 로 이어진 합의가 처음 생긴 시각을 찾아, 그때 직전 30분 지수가 반대였으면 True.
+    한 번 막힌 합의는 끊겼다가 다시 생기기 전까지 계속 막힌다."""
+    if not FILTER_CONS_IDX or not d:
+        return False
+    t0 = t
+    while t0 - 60 >= 9 * 3600 and target(t0 - 60) == d:
+        t0 -= 60
+    return _idx_against(points, t0, d)
+
+
+def _flow_block_reason(key: str, d: int) -> Optional[str]:
+    """실매매·가상매매 신규 진입 직전 필터1. 같은 방향을 이미 보유 중이면(수량 추가) 대상이 아니다."""
+    if not FILTER_FLOW_SAME:
+        return None
+    try:
+        held = _load_strategy_ledger()["strategies"].get(key, {}).get("kospi200" if d > 0 else "inverse", {}).get("qty")
+        if held:
+            return None
+        now = datetime.now(KST)
+        pts = _load_similarity_history(now.date().isoformat()).get("points") or []
+        if _flow_same(pts, now.hour * 3600 + now.minute * 60 + now.second):
+            return "개인 수급과 지수가 같은 방향(최근 30분) - 신규 진입 건너뜀"
+    except Exception as e:
+        logger.warning(f"[필터] 개인·지수 방향 확인 실패 → 신규 진입 차단: {e}")
+        return "개인·지수 필터 확인 실패로 신규 진입 차단"
+    return None
+
+
 def _risk_block_reason(key: str, d: int, topup: bool = False) -> Optional[str]:
     """신규 진입 차단 사유(없으면 None). d: +1 KODEX200 / -1 인버스. 가상매매는 대상 아님. 계산 실패 시 신규 진입을 막는다(청산에는 영향 없음).
     ⭐ 2026-11-24: 마지막에 매수(진입) 횟수 제한도 점검한다. topup=True 는 이미 보유 중인 방향의 수량 조절 매수(횟수 제한 대상 아님)."""
+    if not topup:
+        _rr_flow = _flow_block_reason(key, d)
+        if _rr_flow:
+            return _rr_flow
     _rr_rest = _rest_block_reason(key, d, topup)      # ⭐ 2026-12-06: 전일 급등 다음날 쉬기(가상매매 적용 여부는 설정 apply_virtual)
     if _rr_rest:
         return _rr_rest
@@ -11167,6 +11374,11 @@ def _risk_block_reason(key: str, d: int, topup: bool = False) -> Optional[str]:
         until = float(((st["reentry"].get(key) or {}).get(str(d))) or 0)
         if until > time.time() and _risk_eff(rg, key, "reentry_min") > 0:
             return f"손실 청산 후 같은 방향 재진입금지 중({datetime.fromtimestamp(until, KST).strftime('%H:%M')}까지)"
+        if not topup:
+            _ad = _adopted_block_reason(key, d, datetime.now(KST).strftime("%H:%M"), (st.get("entries") or {}).get(key),
+                                       (st.get("done") or {}).get(key))
+            if _ad:
+                return _ad
         _el = _entry_limit_block_reason(key, d, st, topup)      # ⭐ 2026-11-24: 매수(진입) 횟수 제한
         if _el:
             return _el
@@ -11232,7 +11444,7 @@ def _risk_note_entry(key: str, sym_key: Optional[str] = None) -> None:
         logger.debug(f"[위험관리] 진입 기록 실패(무시): {e}")
 
 
-def _risk_note_sell(key: str, sym_key: str, realized: float, closed: bool) -> None:
+def _risk_note_sell(key: str, sym_key: str, realized: float, closed: bool, cost: float = 0.0) -> None:
     """원장 매도 반영 시 호출(_ledger_sell). 한 번의 진입~전량 청산 손익을 모아 연속 손실 횟수를 센다(손실 +1, 이익 → 0). 예외는 삼킨다."""
     try:
         st = _risk_load_state(datetime.now(KST).date().isoformat())
@@ -11241,9 +11453,13 @@ def _risk_note_sell(key: str, sym_key: str, realized: float, closed: bool) -> No
         with _risk_lock:
             st["acc"][ak] = float(st["acc"].get(ak, 0.0)) + float(realized)
             st.setdefault("pnl_day", {})[key] = float(st["pnl_day"].get(key, 0.0)) + float(realized)      # ⭐ 2026-12-05: 규칙 A - 그날 전략별 누적 실현손익(부분 매도 포함)
+            costs = st.setdefault("acc_cost", {})
+            costs[ak] = float(costs.get(ak, 0.0)) + float(cost)
             if not closed:
                 return
             total = st["acc"].pop(ak, 0.0)
+            st.setdefault("done", {}).setdefault(key, []).append(
+                [1 if sym_key == "kospi200" else -1, total, costs.pop(ak, 0.0), datetime.now(KST).strftime("%H:%M")])
             st["entry"].pop(key, None)
             n_lim = int(_risk_eff(_risk_cfg(), key, "streak_n") or 0)
             if n_lim > 0:
@@ -12791,11 +13007,12 @@ def _s15_tick_impl(kis) -> None:
             ls = _s15_leg(leg)
             cur = _s15_sync_leg(ledger, leg)
             tgt = sigs[leg]["tgt"]
-            if _chase_bp > 0 and tgt is not None:
-                _t2 = _s15_chase_adjust(tgt, cur, bd["g"]["x"], t, _chase_bp)
+            _bp = _chase_bp or (100.0 if _adopted_chase(leg) else 0.0)
+            if _bp > 0 and tgt is not None:
+                _t2 = _s15_chase_adjust(tgt, cur, bd["g"]["x"], t, _bp)
                 if _t2 != tgt and leg not in _chase_logged:
                     _chase_logged.add(leg)
-                    logger.info(f"{tag} {S15.LEG_SPECS[leg]['label']}: 추격금지(옵션②) - 시가 대비 +{_chase_bp:g}bp 이상, KODEX200 신규 매수 차단(목표 0)")
+                    logger.info(f"{tag} {S15.LEG_SPECS[leg]['label']}: 추격금지(옵션②) - 시가 대비 +{_bp:g}bp 이상, KODEX200 신규 매수 차단(목표 0)")
                 tgt = _t2
             if ls.get("halted") or tgt is None:
                 plan[leg] = ("skip", cur, tgt)
@@ -13071,6 +13288,11 @@ def _am_run(kis, key: str, p: dict, qty_mult: float) -> None:
     ledger = _load_strategy_ledger()
     cur = _b8b_position_dir(ledger, key)
     tgt = AM.target_at(bd["k"][i_now], ps["base"], bd["g"]["x"][i_now], ps["pc"], cur, p["k"], p["idx_filter"])
+    if (key == AMOM_KEY and get_strategy_settings().get("amom_chase", True) and p == AMOM_PARAMS_DEFAULT   # 시험한 기본 파라미터일 때만
+            and _amom_chase_adopted()):     # 지수가 시가 대비 +1% 이상이면 KODEX200 신규 매수 차단(재현과 같은 함수)
+        tgt = _s15_chase_adjust(tgt, cur, bd["g"]["x"], i_now, 100.0)
+    if key == S15M_KEY and _adopted_chase(key):
+        tgt = _s15_chase_adjust(tgt, cur, bd["g"]["x"], i_now, 100.0)
     mom = (float(bd["k"][i_now]) / ps["base"] - 1.0) * 100.0 if bd["k"][i_now] else float("nan")
     logger.info(f"{tag} 모멘텀 {mom:+.3f}% (K {p['k']:g}%) 지수 {bd['g']['x'][i_now]:,.2f}/전일 {ps['pc']:,.2f} 필터 {'ON' if p['idx_filter'] else 'OFF'} → 목표 "
                 f"{'없음' if tgt is None else ('KODEX200' if tgt > 0 else ('인버스' if tgt < 0 else '무포지션'))} (현재 {'KODEX200' if cur > 0 else ('인버스' if cur < 0 else '무포지션')})")
@@ -13939,9 +14161,10 @@ def _c3_signal(points: list, slot: int, spec: dict, today_str: str) -> dict:
     last = _secs(spec["last_eval"])
     fns = {"a2": lambda p, s, iv: _a2_signal(p, s, iv), "a4": lambda p, s, iv: _a4_signal(p, s, iv),
            "v": lambda p, s, iv: _v_signal(p, s, interval_min=iv)}
-    dirs, tags = [], []
+    dirs, tags, hists = [], [], []
     for kind, iv, first in spec["subs"]:
         cur, t = 0, _secs(first) + shift
+        hists.append([])
         while t <= slot and t <= last:
             try:
                 r = fns[kind](points, t, iv)
@@ -13950,12 +14173,22 @@ def _c3_signal(points: list, slot: int, spec: dict, today_str: str) -> dict:
                 r = {}
             if not r.get("gap") and r.get("d") is not None:
                 cur = r["d"]
+            hists[-1].append((t, cur))
             t += max(int(iv), 1) * 60
         dirs.append(cur)
         tags.append(f"{kind.upper()}{'롱' if cur > 0 else '인버스' if cur < 0 else '-'}")
     need = int(spec.get("min_agree", 2))
     up, dn = sum(1 for x in dirs if x > 0), sum(1 for x in dirs if x < 0)
     why = " ".join(tags) + f" (롱 {up} / 인버스 {dn}, 합의 {need}개 이상)"
+
+    def target(t_: int) -> int:
+        ds = [next((c for ts, c in reversed(h) if ts <= t_), 0) for h in hists]
+        u, n = sum(1 for x in ds if x > 0), sum(1 for x in ds if x < 0)
+        return 1 if (u >= need and u > n) else (-1 if (n >= need and n > u) else 0)
+
+    g = target(slot)
+    if len(hists) >= 3 and _cons_vetoed(target, points, slot, g):
+        return {"d": None, "flat": True, "mult": 1, "why": why + " → 합의 발생 시 30분 지수가 반대 - 진입 금지", "gap": False}
     if up >= need and up > dn:
         return {"d": 1, "mult": 1, "why": why + " → 롱", "gap": False}
     if dn >= need and dn > up:
@@ -14192,6 +14425,8 @@ def _cn_signal_core(points: list, slot: int, spec: dict, today_str: str) -> dict
     if spec.get("re_dir") and tgt == int(spec.get("re_dir")):       # ⭐ 2026-11-14: C7 재진입 선택(합의 소멸 청산 후 같은 방향은 새 합의를 더 오래 확인)
         conf = max(conf, int(spec.get("re_confirm") or conf))
         why += f" [재진입 재확인 {conf}분]"
+    if len(subs) >= 3 and _cons_vetoed(lambda t_: target(t_)[0], points, slot, tgt):
+        return {"d": None, "flat": True, "mult": 1, "why": why + " → 합의 발생 시 30분 지수가 반대 - 진입 금지", "gap": False}
     for k in range(1, conf):
         if target(slot - 60 * k)[0] != tgt:
             return {"d": None, "mult": 1, "why": why + f" → {'롱' if tgt > 0 else '인버스'} 후보(확인 {conf}분 대기)", "gap": False}
@@ -14238,6 +14473,8 @@ def _swv_c7_pos(points: list, slot: int, t0: int, shift: int, today_str: str) ->
     pos, t_ = 0, _secs("09:50:00") + shift
     while t_ <= t0:
         g = tg(t_)
+        if _cons_vetoed(tg, points, t_, g):
+            g = 0
         if g == 0:
             pos = 0
         elif all(tg(t_ - 60 * k) == g for k in range(1, conf)):
@@ -15300,7 +15537,11 @@ def _xadd_order(kis, side: str, sym_key: str, qty: int, why: str, label: str):
         if _stop:
             logger.info(f"{tag} {symbol} {_stop} - 매수 건너뜀")
             return False, 0, None
-        qty = _clamp_buy_qty(kis, symbol, int(qty), name, ledger)
+        _flow = _flow_block_reason(XADD_KEY, 1 if sym_key == "kospi200" else -1)
+        if _flow:
+            logger.info(f"{tag} {symbol} {_flow}")
+            return False, 0, None
+        qty = _clamp_buy_qty(kis, symbol, int(qty), name, ledger, XADD_KEY)
     if qty <= 0:
         return (side == "sell"), 0, None
     res: dict = {}

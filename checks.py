@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """시험·검증 모음(실주문 없음). 통합: test_orders.py + verify_new.py + stress.py
 사용: python checks.py orders
+      python checks.py adopt [통합_일별자료.xlsx]   (채택 옵션을 봇이 읽는 파일로 저장)
       python checks.py verify [통합_일별자료.xlsx]
       python checks.py stress [통합_일별자료.xlsx] [--all]"""
 import sys
 
 CMD = sys.argv[1] if len(sys.argv) > 1 else ""
-if CMD not in ("orders", "verify", "stress"):
+if CMD not in ("orders", "verify", "stress", "adopt"):
     sys.exit(__doc__)
 del sys.argv[1]          # 아래 각 시험은 원래와 같은 인자를 받는다
 
@@ -442,3 +443,45 @@ elif CMD == "stress":   # 원본: stress.py
     if __name__ == "__main__":
         args = [a for a in sys.argv[1:] if a != "--all"]
         main(args[0] if args else "통합_일별자료.xlsx", "--all" in sys.argv)
+
+elif CMD == "adopt":   # 앱과 같은 판정(analysis)으로 adopted_options.json 생성
+    import json, os
+    import analysis as A
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "통합_일별자료.xlsx")
+    out = os.path.join(here, "adopted_options.json")
+    frozen = {}
+    if os.path.exists(out):
+        with open(out, encoding="utf-8") as f:
+            frozen = json.load(f).get("frozen", {})
+    cache = os.path.join(os.path.expanduser("~"), ".adopt_cache")   # pickle 은 공용 폴더에 두지 않는다
+    os.makedirs(cache, exist_ok=True)
+    runs = {c: A.run_all(path, progress=print, delay=1, slip=1, cache_dir=cache, chase=c) for c in (True, False)}
+    on, off = (runs[c].get("all", runs[c]) for c in (True, False))
+    picked, chased = {}, []
+    bot_keys, skipped = set(A.tb._load().ALL_LEDGER_KEYS), []
+    for key in sorted({k for r in off["recs"].values() for k in r}):
+        bot = "similarity_top" if key == "similarity" else key      # 재현 이름 -> 봇 원장 이름
+        if bot not in bot_keys:          # 조합4개 합산(s15) 등: 봇은 레그별로 주문하므로 레그에서 판정
+            skipped.append(key)
+            continue
+        c = A.chase(on, off, key)
+        if c and c["ok"]:
+            chased.append(bot)
+        src = on if c and c["ok"] else off
+        opt = A.resolve(src, key, frozen=frozen)[0]
+        if opt != A.DEFAULT:
+            picked[bot] = list(opt)
+    with open(out + ".tmp", "w", encoding="utf-8") as f:
+        json.dump({"asof": off["market"][-1]["date"], "strategies": picked, "chase": chased, "amom_chase": "amom" in chased,
+                   "frozen": frozen}, f, ensure_ascii=False, indent=1)
+    os.replace(out + ".tmp", out)
+    print("자료 기준일", off["market"][-1]["date"])
+    print("채택 옵션:", {k: A.opt_label(tuple(v)) for k, v in picked.items()} or "없음")
+    print("추격금지 통과:", chased or "없음")
+    print("봇에 없어 제외한 재현 전략:", skipped or "없음")
+    report = os.path.join(os.path.dirname(path), "adopted_report.tsv")   # 전략×옵션×3구간 적용/미적용
+    with open(report, "w", encoding="utf-8-sig") as f:
+        f.write("\n\n".join(text for _name, text in A.sheets(on, off, 1_000_000)))
+    print("구간별 비교표:", report)
+    print("저장:", out)

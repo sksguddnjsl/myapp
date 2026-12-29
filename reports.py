@@ -1667,14 +1667,14 @@ def groups(doc, res, states, amount):
                           [[i, n] + [won(x) for x in tr._stat(series[n]) + tuple(map(sum, tr._sides(series[n], ups)))]
                            for i, n in enumerate(order, 1)], [600, 3600, 1300, 1300, 1300, 1300])
         for top in tr.TOPS:
-            result = cp.compare(src, dict(res, chase=chase == "ON"), amount, top)
+            result = cp.compare(src, dict(res, chase=chase == "ON"), amount, top, exclude=())
             names = cp.universe(src, series)
             doc.h("추격금지 %s · 구간 순위그룹 TOP %d (합의 ON/OFF)" % (chase, top), 2)
             doc.table(["간격", "기준", "ON손익", "ON MDD", "OFF손익", "OFF MDD", "진입"],
                       [["%d일" % r["size"], r["mode"], won(r["on"]), won(r["on_mdd"]), won(r["off"]), won(r["off_mdd"]), r["count"]]
                        for r in result], [700, 1500, 1500, 1300, 1500, 1300, 700])
             for r in result:
-                ranked = tr.keep_analyze(dates, {n: series[n] for n in names}, r["size"], r["mode"], max(len(names), 1))
+                ranked = tr.keep_analyze(dates, {n: series[n] for n in names}, r["size"], r["mode"], max(len(names), 1), exclude=())
                 picks = [cp.choose(p, names, top) for p in ranked["picks"]]
                 doc.text("%d일 · %s" % (r["size"], r["mode"]), bold=True, after=40)
                 if r["blocks"]:

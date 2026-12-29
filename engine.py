@@ -592,7 +592,7 @@ def sim_sub(day, name, fee=FEE, chase=False, first_eval=30, interval=30, last_ev
         if not stopped and tg != pos and (pos == 0 or t - ent_t >= minhold):
             if pos != 0:
                 close(t, fill(pos, t))
-            if tg != 0:
+            if tg != 0 and not flow_same(day, t):
                 pos, ent_t, ent_px = tg, t, fill(tg, t, True)
                 realized -= cost(ent_px, fee)
                 scan = t + delay + 1
@@ -662,7 +662,7 @@ def sim_A(day, t0_min=570, interval=3, kpct=0.2, filt=True, fee=FEE, cap_won=CAP
                 pos = 0
                 if spans is not None:
                     spans[-1][2] = t
-            if tg != 0:
+            if tg != 0 and not flow_same(day, t):
                 if spans is not None:
                     spans.append(["L" if tg > 0 else "I", t, n - 1])
                 seg_start = cap
@@ -684,6 +684,20 @@ def sim_A(day, t0_min=570, interval=3, kpct=0.2, filt=True, fee=FEE, cap_won=CAP
     return (cap - 1) * cap_won, ntr, [(s, v * cap_won) for s, v in trades]
 
 
+FILTER_FLOW_SAME = True      # 필터1: 최근 30분 개인 수급과 지수가 같은 방향이면 신규 진입 건너뜀
+FILTER_CONS_IDX = True       # 필터2: 3개 이상 합의가 새로 생길 때 최근 30분 지수가 반대면 진입 금지
+FILTER_WIN = 30              # 분
+
+
+def flow_same(day, t):
+    b = max(0, t - FILTER_WIN)
+    return FILTER_FLOW_SAME and (day["p"][t] - day["p"][b]) * (day["idx"][t] - day["idx"][b]) > 0
+
+
+def idx_against(day, t, sign):
+    return FILTER_CONS_IDX and (day["idx"][t] - day["idx"][max(0, t - FILTER_WIN)]) * sign < 0
+
+
 AGREE_OK = ("B", "B-1", "B-2", "B-3", "B-4", "A1", "A2", "2")     # 장중 거래 시각이 있는 전략
 
 
@@ -703,6 +717,7 @@ def sim_agree(day, members, fee=FEE, delay=0, max_entries=None):
     반환 [(L/I, 진입t, 청산t, 투자금 대비 수익률)]. 비중 증액은 추가 매수(매수 횟수에 포함), 감액은 일부 매도."""
     last = day["n"] - 1
     out, lots, held, buys = [], [], None, 0      # lots = [진입t, 매수가, 비중]
+    formed, vetoed = 0, False
 
     def price(side, t):
         return day["k" if side == "L" else "inv"][t]
@@ -724,6 +739,12 @@ def sim_agree(day, members, fee=FEE, delay=0, max_entries=None):
             net = sum(w if s == "L" else -w for s, a, b, w in tr if a <= t < b)
             signs.append((net > 1e-9) - (net < -1e-9))
         target = agree_target(signs)
+        if len(members) >= 3:
+            sign = (target > 0) - (target < 0)
+            if sign != formed:                   # 합의가 새로 생긴 시점에만 판정
+                formed, vetoed = sign, bool(sign) and idx_against(day, t, sign)
+            if vetoed:
+                target = 0.0
         side = "L" if target > 0 else "I" if target < 0 else None
         have = sum(x[2] for x in lots)
         want = abs(target)
@@ -734,7 +755,7 @@ def sim_agree(day, members, fee=FEE, delay=0, max_entries=None):
             p = price(held, f)
             sell(t, p, cost(p, fee), have if side != held else have - want)
         have = sum(x[2] for x in lots)
-        if side and want - have > 1e-9 and (not max_entries or buys < max_entries):
+        if side and want - have > 1e-9 and (not max_entries or buys < max_entries) and not (not lots and flow_same(day, t)):
             held = side
             lots.append([t, price(side, f), want - have])
             buys += 1
@@ -797,6 +818,8 @@ def sim_D(days, fee=FEE, conflict_skip=False, single_w=0.5, only=None, chase=Fal
             rules = chase_rules if chase_rules is not None else ((0, 1) if chase else ())      # 추격금지를 적용할 규칙
             if rules and day["idx"][t20] / day["idx"][0] - 1 >= 0.01:      # 추격금지: KODEX200 신규매수만 뺀다
                 cands = [c for c in cands if not (c[1] == 1 and c[0] in rules)]
+            if flow_same(day, t20):
+                cands = []
             for ridx, side in cands:
                 buy = (day.get("k_close") if side > 0 else day.get("inv_close")) or \
                       (day["k_raw"][-1] if side > 0 else day["inv_raw"][-1])     # (v45) 매수가 = 공식 종가, 없으면 15:30 행
@@ -956,6 +979,15 @@ def sim_pce(rows, date, fee=FEE, k_close=None, inv_close=None):
         ns = next_sample(key, t)
         if ns is None:
             return False
+        if FILTER_FLOW_SAME:
+            def change(col):
+                seen = [(r[0], r[col]) for r in rows if r[0] <= t and r[col] is not None]
+                if not seen:
+                    return 0.0
+                old = [v for s_, v in seen if s_ <= t - FILTER_WIN * 60]
+                return seen[-1][1] - (old[-1] if old else seen[0][1])
+            if change(1) * change(4) > 0:
+                return False
         px = buy_px(key, ns[1])
         if key == "K":
             q = PCE_QTY

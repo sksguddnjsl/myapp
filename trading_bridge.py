@@ -269,6 +269,7 @@ def _basic(m, key, points, tss, shift):
     step = 60 if key in ("idx_momentum", "s5u") else m.INTRADAY_CHECK_INTERVAL_SEC
     t, last, cur, prev, hist, seen = m._secs("09:30:00") + shift, m._secs("15:19:00"), 0, None, [], 0
     low, high, state = None, None, {}
+    prev_major, vetoed = 0, False
     fields = {"personal": ("prsn", 1), "personal_rev": ("prsn", -1), "foreign": ("frgn", 1), "institution": ("orgn", 1)}
     while t <= last:
         while seen < len(tss) and tss[seen] <= t:
@@ -305,6 +306,13 @@ def _basic(m, key, points, tss, shift):
                 elif key == "consensus":
                     tot = [sg.get(k, 0) for k in m.VOTER_KEYS]
                     d = 1 if tot.count(1) >= 2 else -1 if tot.count(-1) >= 2 else 0
+                    if d != prev_major:                      # 합의가 새로 생긴 시점에 필터2 판정
+                        prev_major, vetoed = d, m.FILTER_CONS_IDX and m._idx_against(points, t, d)
+                    if d and vetoed:                         # 진입 금지: 반대 보유분만 정리
+                        if cur == -d:
+                            hist.append((t, 0, 1.0))
+                            cur = 0
+                        d = 0
                 elif key == "pair":
                     a, b = (sg.get(k, 0) for k in m.PAIR_KEYS_DEFAULT)
                     d = a if a == b else 0
@@ -346,6 +354,8 @@ def _s15_hist(m, leg, bd, halts, points, tss):
         tgt = S.leg_signal(leg, bd["g"], t)["tgt"]
         if _chase[0]:
             tgt = m._s15_chase_adjust(tgt, pos, bd["g"]["x"], t, CHASE_BP)
+        if tgt and tgt != pos and m._flow_same(points, sec):      # 필터1: 신규 진입 대신 현금
+            tgt = 0
         if tgt is None or not S.allowed_change(pos, tgt, t, entry_t, spec["min_hold"]):
             continue
         new_px = m._s15_px(bd, tgt, t) if tgt else None
@@ -385,6 +395,8 @@ def _amom_hist(m, bd, halts, prev_idx, params=None):
             continue
         cur = tgt                                   # 신호 방향(못 산 경우에도 유지)
         act = m._s15_chase_adjust(tgt, held, bd["g"]["x"], i, CHASE_BP) if _chase[0] else tgt
+        if act and act != held and m._flow_same(bd["points"], sec):
+            act = 0
         if act != held:
             hist.append((sec, act, 1.0))
             held = act
@@ -394,6 +406,8 @@ def _file_strategies(m, raw_points, points, tss, halts, prev_idx, prev_s15):
     """strategy15.py·strategy_amom.py 전략의 하루 기록."""
     out = {}
     bd = m._s15_build(raw_points, 15 * 3600 + 30 * 60) if m.S15_AVAILABLE else None
+    if bd:
+        bd = dict(bd, points=points)
     trades = lambda h: m._rb_run_changes(points, tss, halts, h)
     if bd:
         legs = {k: trades(_s15_hist(m, k, bd, halts, points, tss)) for k in m.S15.LEG_KEYS}

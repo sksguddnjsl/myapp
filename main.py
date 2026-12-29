@@ -1293,7 +1293,7 @@ class BacktestApp(App):
         saved0 = self._load_caps()
         self.chase = True          # 추격금지(지수 +1%) 기본 적용
         self._load_chase()                           # 전략별 해제(자동 판정 + 수동)
-        self.trade_amount = int(saved0.get("_amount") or 1000000)
+        self.trade_amount = int(saved0.get("_amount100") or 1000000)          # 기본 100만원. 변경 전에 저장한 값은 쓰지 않는다
         self.combos = {n: list(k for k in saved0.get("_best" + n[2:], ["B", "A1"] if n == "최적" else []) if k in BEST_POOL or k.startswith("X:")) for n in SLOT_NAMES}
         self.slot, self.checks, self.best_chips, self._chip_lock = "최적", {}, {}, False
         self._load_extra()
@@ -1705,7 +1705,7 @@ class BacktestApp(App):
             self._paint_money(value)
         self.trade_amount = value
         try:
-            data = dict(self._load_caps(), _amount=value)
+            data = dict(self._load_caps(), _amount100=value)
             with open(os.path.join(self.user_data_dir, "capital.json"), "w", encoding="utf-8") as f:
                 json.dump(data, f)
         except Exception:
@@ -1954,7 +1954,7 @@ class BacktestApp(App):
             with open(os.path.join(self.user_data_dir, "opt_apply.json"), encoding="utf-8") as f:
                 return json.load(f) is True
         except Exception:
-            return False                    # 기본 OFF
+            return True                     # 기본 ON (기준을 통과한 옵션만 적용됨)
 
     def _save_opt_apply(self, chip, _state):
         chip.text = "매매옵션 적용 " + ("ON" if chip.active else "OFF")
@@ -2896,7 +2896,7 @@ class BacktestApp(App):
         self.caps = {k: self.trade_amount for k in engine.STRATS + list(self.extra)}
         try:
             with open(os.path.join(self.user_data_dir, "capital.json"), "w", encoding="utf-8") as f:
-                json.dump(dict(_amount=self.trade_amount, _best=best, _best1=self.combos["최적1"], _best2=self.combos["최적2"], _chase=self.chase, _auto=sel, _start=st, _end=en, _preset=self.preset, _dates=self.avail_dates, delay=ex["delay"], slip=ex["slip"]), f)
+                json.dump(dict(_amount100=self.trade_amount, _best=best, _best1=self.combos["최적1"], _best2=self.combos["최적2"], _chase=self.chase, _auto=sel, _start=st, _end=en, _preset=self.preset, _dates=self.avail_dates, delay=ex["delay"], slip=ex["slip"]), f)
         except Exception:
             pass
         self._save_last(path)
