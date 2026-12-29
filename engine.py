@@ -752,8 +752,14 @@ def _median(v):
     return s[m // 2] if m % 2 else (s[m // 2 - 1] + s[m // 2]) / 2
 
 
-def sim_D(days, fee=FEE, conflict_skip=False, single_w=0.5, only=None, chase=False):
-    """D = (D-외기 + D-30분) / 2. 반환: {날짜: 매도일 손익}, 거래목록[(매도일, 규칙, 상품, 원손익(0.5배 반영))]
+D_BY_BUY = True          # D 계열 손익을 적는 날짜: True = 매수일, False = 매도일(종전)
+
+
+D_BOTH_ONLY = True       # D(종가외기30): 두 신호가 모두 있고 방향이 같을 때만 매수. False = 종전
+
+
+def sim_D(days, fee=FEE, conflict_skip=False, single_w=0.5, only=None, chase=False, both_only=False, chase_rules=None):
+    """D = (D-외기 + D-30분) / 2. 반환: {날짜: 손익}, 거래목록[(날짜(D_BY_BUY 에 따라 매수일/매도일), 규칙, 상품, 원손익(0.5배 반영))]
     conflict_skip=True (D2): 규칙1(외기)과 규칙2(30분)가 모두 신호인데 방향이 다르면 그날 매수 금지.
     single_w: 한 규칙만 신호인 날의 비중 (0.5 = D와 동일, 1.0 = 1배). 두 규칙이 같은 방향이면 항상 0.5씩."""
     def at(day, clock_min):
@@ -775,19 +781,22 @@ def sim_D(days, fee=FEE, conflict_skip=False, single_w=0.5, only=None, chase=Fal
     hist1, hist2 = [], []
     for i, day in enumerate(days):
         s = sig[i]
-        if s is not None and i + 1 < len(days):
+        if s is not None and (D_BY_BUY or i + 1 < len(days)):
             t20 = 920 - day["m0"]
-            nxt = days[i + 1]
+            book = day["date"] if D_BY_BUY else days[i + 1]["date"]
             cands = []                                       # (규칙번호, 방향)
             for ridx, (val, hist) in enumerate(((s[0], hist1), (s[1], hist2))):
                 if len(hist) >= 5 and abs(val) >= _median([abs(x) for x in hist]) and val != 0:
                     cands.append((ridx, _sign(val) if ridx == 0 else -_sign(val)))
             if conflict_skip and len(cands) == 2 and cands[0][1] != cands[1][1]:
                 cands = []                                   # 두 규칙 방향 불일치 -> 매수 금지
+            if both_only and (len(cands) != 2 or cands[0][1] != cands[1][1]):
+                cands = []                                   # 두 신호가 같은 방향이 아니면 매수 안 함
             if only is not None:                             # 규칙1(0)/규칙2(1) 단독, 1.0배
                 cands = [c for c in cands if c[0] == only]
-            if chase and day["idx"][t20] / day["idx"][0] - 1 >= 0.01:      # 추격금지: KODEX200 신규매수만 뺀다
-                cands = [c for c in cands if c[1] != 1]
+            rules = chase_rules if chase_rules is not None else ((0, 1) if chase else ())      # 추격금지를 적용할 규칙
+            if rules and day["idx"][t20] / day["idx"][0] - 1 >= 0.01:      # 추격금지: KODEX200 신규매수만 뺀다
+                cands = [c for c in cands if not (c[1] == 1 and c[0] in rules)]
             for ridx, side in cands:
                 buy = (day.get("k_close") if side > 0 else day.get("inv_close")) or \
                       (day["k_raw"][-1] if side > 0 else day["inv_raw"][-1])     # (v45) 매수가 = 공식 종가, 없으면 15:30 행
@@ -798,8 +807,8 @@ def sim_D(days, fee=FEE, conflict_skip=False, single_w=0.5, only=None, chase=Fal
                     ret = sell / buy - 1 - cost(buy, fee) - cost(sell, fee)
                     w_ = 1.0 if only is not None else (single_w if len(cands) == 1 else 0.5)
                     won = ret * CAPITAL * w_             # 규칙당 건당 100만원, D 합성은 규칙마다 0.5배(단독 신호는 single_w)
-                    pnl[nxt["date"]] += won
-                    trades.append((nxt["date"], "외기" if ridx == 0 else "30분", "L" if side > 0 else "I", won))
+                    pnl[book] += won
+                    trades.append((book, "외기" if ridx == 0 else "30분", "L" if side > 0 else "I", won))
         if s is not None:
             hist1.append(abs(s[0]))
             hist2.append(abs(s[1]))
@@ -1163,7 +1172,7 @@ SLOTS = ("최적1", "최적2")          # 직접 고른 전략의 균등 평균 
 
 # 화면 표시 이름(내부 키는 그대로). B-4 = A1 모멘텀이라 화면에서는 A1 하나만 고른다.
 LABELS = {"B": "수급4개", "B-1": "1개외기", "B-2": "2개반외기", "B-3": "3개반증감", "B-4": "4지수1.0%", "A1": "4지수1.0%", "A2": "지수0.2%",
-          "1": "수급손실50%", "2": "추격금지", "1+2": "금지+지수0.2%", "D": "종외기30", "D2": "종가D2", "D2x1": "D2전액",
+          "1": "수급손실50%", "2": "추격금지", "1+2": "금지+지수0.2%", "D": "종가외기30", "D2": "종가D2", "D2x1": "D2전액",
           "규칙1": "종가외기", "규칙2": "종가30분", "pce": "개반3", "B+1+2+D2": "금지지수0.2%+D2"}
 EXTRA_NAMES = {}        # 랭킹에서 추가한 전략 {키: 표시 이름}
 
@@ -1190,7 +1199,7 @@ def run_backtest(*args, **kwargs):
         return _run_backtest(*args, **kwargs)
 
 
-def _run_backtest(days_raw, options=("2",), fee=FEE, end_date=None, progress=None, capital=None, delay=1, slip=1, best=None, start_date=None, auto=None, auto_pool=None, auto_main=None, max_entries=None, slots=None, extra=None, chase=False, agree=False, override=None):
+def _run_backtest(days_raw, options=("2",), fee=FEE, end_date=None, progress=None, capital=None, delay=1, slip=1, best=None, start_date=None, auto=None, auto_pool=None, auto_main=None, max_entries=None, slots=None, extra=None, chase=False, agree=False, override=None, chase_off=()):
     """options: 'B','1','2','A1','A2','D','규칙1','규칙2','pce','최적'(+'1+2','D2') 중 선택. 선택한 것만 결과에 표시.
     best: '최적'을 이루는 전략 목록(균등 평균). 예: ['2','A1']
     auto: '수익극대화'|'손실최소화'|'균등'|'전체'(세 기준 모두 계산, 최적 곡선=auto_main 기준 1위, 기본 균등) 이면 auto_pool(후보 전략) 중 최적 구성을 자동으로 찾아 '최적'으로 표시(best는 무시).
@@ -1334,7 +1343,9 @@ def _run_backtest(days_raw, options=("2",), fee=FEE, end_date=None, progress=Non
     for dname, skip, only, sw in (("D", False, None, 0.5), ("D2", True, None, 0.5), ("D2x1", True, None, 1.0),
                                   ("규칙1", False, 0, 0.5), ("규칙2", False, 1, 0.5)):
         if dname in want:
-            dp, dtr = sim_D(all_days, fee, conflict_skip=skip, single_w=sw, only=only, chase=chase)
+            dp, dtr = sim_D(all_days, fee, conflict_skip=skip, single_w=sw, only=only,
+                            chase_rules=tuple(i for i, r in enumerate(("규칙1", "규칙2")) if chase and r not in chase_off),
+                            both_only=D_BOTH_ONLY and dname == "D")
             series[dname] = [dp[d] for d in dates]
             in_range = set(dates)
             dtr = [x for x in dtr if x[0] in in_range]

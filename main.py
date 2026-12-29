@@ -96,8 +96,8 @@ STRAT_DESC = {
     "1+2": "추격금지를 적용한 수급4개 위에 수급손실50%를 적용. 전일 손익이 손실이면 당일 절반은 지수0.2%로 운용.",
     "A1": "KODEX200이 09:30 가격보다 1.0% 이상 오르면 매수, 내려가면 인버스, 그 사이면 유지. 30분마다 판단, 지수 필터 없음. 당일 청산. 학습 최적값이라 낙관적.",
     "A2": "KODEX200이 09:30 가격보다 0.2% 이상 오르면 매수, 그보다 내려가면 인버스, 그 사이면 유지. 3분마다 판단. 지수가 전일 종가 아래면 매수 대신 인버스. 당일 청산.",
-    "D": "종가에 사서 다음 날 시가에 매도. 외국인+기관의 1시간 수급은 따라가고 지수의 30분 움직임은 반대로(강한 신호만, 각 규칙 투자금의 절반).",
-    "D2": "D와 같지만 규칙1(외기)과 규칙2(30분)가 둘 다 신호인데 방향이 다르면 그날 매수 안 함. 종가 매수 → 익일 시가 매도.",
+    "D": "종가에 사서 다음 날 시가에 매도. 외국인+기관의 1시간 수급은 따라가고 지수의 30분 움직임은 반대로. 두 신호가 모두 강하고 방향이 같을 때만 투자금 전액 매수.",
+    "D2": "D와 달리 한 규칙만 신호인 날도 절반을 매수. 두 신호의 방향이 다르면 매수 안 함. 종가 매수 → 익일 시가 매도.",
     "D2x1": "종가D2와 같지만 한 규칙만 신호인 날은 투자금 전액(1배)으로 매수. 두 규칙이 같은 방향이면 절반씩, 다르면 매수 안 함.",
     "규칙1": "종가D 중 외국인+기관 1시간 수급을 따라가는 규칙만 단독 운용(1배). 종가 매수 → 익일 시가 매도.",
     "규칙2": "종가D 중 지수의 마지막 30분 움직임과 반대로 가는 규칙만 단독 운용(1배). 종가 매수 → 익일 시가 매도.",
@@ -906,6 +906,29 @@ def rank_combos(res):
     return out
 
 
+CHASE_COMBINED = {"s15", "M:1", "M:2", "M:1+2", "M:D", "M:D2", "M:D2x1"}     # 2개 이상으로 구성: 하위 전략에서 설정
+
+
+def remix_s15(res):
+    """전체전략의 수급4개 기록을 하위 4개 기록의 합(1/4씩)으로 다시 만든다."""
+    recs = res["recs"]
+    for d, r in recs.items():
+        legs = [r.get(k) for k in ("s15a", "s15b", "s15c", "s15d")]
+        if "s15" not in r or None in legs:
+            continue
+        tr = [[t[0], t[1], t[2], t[3] / 4, t[4] / 4] for x in legs for t in x.get("tr", [])]
+        r["s15"] = dict(live_rules._rec(tr, r["s15"]), turn=sum(x.get("turn", 0.0) for x in legs) / 4)
+    got = [(d["up"], recs.get(d["date"], {}).get("s15")) for d in res["market"]]
+    got = [(u, x) for u, x in got if x]
+    wq = sum(x.get("wq", 0) for _, x in got)
+    tq = sum(t[3] for _, x in got for t in x.get("tr", []) if t[4])
+    for row in res["rows"]:
+        if row["key"] == "s15":
+            row.update(pnl=sum(x["pnl"] for _, x in got), trades=sum(x.get("trades", 0) for _, x in got),
+                       win=100.0 * wq / tq if tq else None,
+                       up=sum(x["pnl"] for u, x in got if u), down=sum(x["pnl"] for u, x in got if not u))
+
+
 def add_main_strategies(res, out, swap=None):
     """메인화면 전략(engine 결과, 전략당 100만원)을 전체전략 단위로 바꿔 합친다. 날짜는 공통 날짜만."""
     scale = res["capital"] / 1000000.0
@@ -1268,7 +1291,8 @@ class BacktestApp(App):
 
         root.add_widget(_text("백테스트 전략 선택", 15, C_GOLD, h=26, bold=True))
         saved0 = self._load_caps()
-        self.chase = True          # 추격금지(지수 +1%) 항상 적용
+        self.chase = True          # 추격금지(지수 +1%) 기본 적용
+        self._load_chase()                           # 전략별 해제(자동 판정 + 수동)
         self.trade_amount = int(saved0.get("_amount") or 1000000)
         self.combos = {n: list(k for k in saved0.get("_best" + n[2:], ["B", "A1"] if n == "최적" else []) if k in BEST_POOL or k.startswith("X:")) for n in SLOT_NAMES}
         self.slot, self.checks, self.best_chips, self._chip_lock = "최적", {}, {}, False
@@ -1521,21 +1545,40 @@ class BacktestApp(App):
         chase = self.chase
 
         def work():
-            res, err, _used = self._compute_trading(paths, main_path, delay, slip, chase, say)
+            res, err, _used = self._compute_trading(paths, main_path, delay, slip, chase, say, per=True)
             Clock.schedule_once(lambda dt: self._done_trading(res, err))
 
         keep_awake.Thread(target=work, daemon=True).start()
 
-    def _compute_trading(self, paths, main_path, delay, slip, chase, say):
+    def _compute_trading(self, paths, main_path, delay, slip, chase, say, per=False):
         """전체전략 계산(작업 스레드용). 반환 (결과, 오류, 사용한 자료)."""
         res, err, used = None, "사용할 자료 파일이 없습니다. 메인화면에서 파일을 선택하세요", None
         try:
             for path in paths:                   # 날짜가 없는 자료는 건너뛰고 다음 후보
                 say("자료 읽는 중")
                 try:
-                    res = unified.run_all(path, progress=say, delay=delay, slip=slip,
-                                                 cache_dir=self.user_data_dir, chase=chase)
+                    if per:                  # 전략별 설정을 반영(ON/OFF 비교 저장은 per=False 로 순수한 ON/OFF)
+                        runs = self._auto_chase(path, delay, slip, say)
+                    else:
+                        runs = {chase: unified.run_all(path, progress=say, delay=delay, slip=slip,
+                                                       cache_dir=self.user_data_dir, chase=chase)}
+                    on = runs[chase]         # 원본은 메인 전략 계산에 다시 쓰므로 복사해서 고친다
+                    res = dict(on, recs={d: dict(r) for d, r in on["recs"].items()})
+                    for part in ("rows", "night_rows"):
+                        if part in on:
+                            res[part] = [dict(r) for r in on[part]]
+                    off_keys = {k for k in self.chase_off if not k.startswith("M:")} if per else set()
                     used, err = path, None
+                    if off_keys:          # 해제한 전략만 추격금지 없이 재현한 값으로 바꾼다
+                        free = runs[False]
+                        for d, recs in res["recs"].items():
+                            recs.update({k: v for k, v in free["recs"].get(d, {}).items() if k in off_keys})
+                        if off_keys & {"s15a", "s15b", "s15c", "s15d"}:
+                            remix_s15(res)          # 수급4개는 하위 4개의 설정을 따른다
+                        for part in ("rows", "night_rows"):
+                            new = {r["key"]: r for r in free.get(part, []) if r["key"] in off_keys}
+                            if part in res:
+                                res[part] = [new.get(r["key"], r) for r in res[part]]
                     break
                 except ValueError as e:
                     if "재현할 날짜" not in str(e):
@@ -1565,14 +1608,15 @@ class BacktestApp(App):
                     if need & {"1", "2", "1+2", "B-1", "B-2", "B-3"}:
                         need.add("B")
                     swap = unified.build(main_path, [k for k in BEST_POOL if k in need], delay, slip, chase,
-                                         cache_dir=self.user_data_dir, progress=say)
+                                         cache_dir=self.user_data_dir, progress=say, off=self._chase_off_names() if per else (),
+                                         runs=runs if main_path == used else None)
                     keys = list(MAIN_ROWS + NIGHT) + mixes
                     out = engine.run_backtest(raw, keys, override=swap, progress=say,
                                               capital={x: 1000000 for x in engine.STRATS + list(self.extra)},
                                               best=best, auto=auto, auto_pool=(POOL if auto else None),
                                               auto_main=sel, delay=delay, slip=slip,
                                               slots={n: combos[n] for n in engine.SLOTS}, extra=dict(self.extra),
-                                              max_entries=live_rules.MAX_ENTRIES, chase=chase)
+                                              max_entries=live_rules.MAX_ENTRIES, chase=chase, chase_off=self._chase_off_names() if per else ())
                     for n in mixes:          # 구성 전략 모두 거래 내역이 있으면 1/n 로 합쳐 상세분석에 보여 준다
                         mem = out["best"] if n == "최적" else combos[n]
                         if mem and all(m in swap for m in mem):
@@ -1922,7 +1966,7 @@ class BacktestApp(App):
         import trading_opt
         from kivy.core.window import Window
         opt = custom or (best["opt"] if use_best else trading_opt.DEFAULT)
-        data = self._chase_data(key) if chase else self.trade_res
+        data = self.trade_res
         res, trades = trading_opt.view(data, key, name, self.trade_amount, opt)
         k = self.trade_amount / data["capital"]
         body = self.tdetail_body
@@ -1965,10 +2009,17 @@ class BacktestApp(App):
             nxt = opt[:i] + (choices[(choices.index(v) + 1) % len(choices) if v in choices else 0],) + opt[i + 1:]
             w.bind(on_release=lambda _w, o=nxt: self._fill_trade(key, name, best, False, o, chase))
             grid.add_widget(w)
-        forced = bool(self.trade_res.get("chase"))          # 전체 실행에서 이미 켠 경우
-        w = button("추격금지\n%s" % ("전체 적용" if forced else "지수+1%" if chase else "기본"), forced or chase, True)
-        if not forced:
-            w.bind(on_release=lambda *_: self._set_detail_chase(key, name, opt, not chase))
+        ck = self._chase_key(key)
+        rule = key in ("M:2", "M:1+2")          # 추격금지가 전략 규칙
+        combined = ck in CHASE_COMBINED or key[2:] in SLOT_NAMES or key.startswith("M:X:")
+        fixed = rule or combined
+        on = ck not in self.chase_off
+        mode = "수동" if ck in self.chase_manual else "자동"
+        w = button("추격금지\n%s" % ("전략 규칙" if rule else "하위 설정" if combined else "%s %s" % (mode, "적용" if on else "해제")),
+                   rule or (not combined and on), not combined)
+        w.disabled = combined
+        if not fixed:
+            w.bind(on_release=lambda *_: self._toggle_chase(key, name, best, opt))
         grid.add_widget(w)
         cut = best["cut"]
         card.add_widget(_wrap("기본 → 최적화 (선정 앞 %d일 · 확인 뒤 %d일)" % (cut, best["n"] - cut), 11, C_AMBER))
@@ -2011,56 +2062,64 @@ class BacktestApp(App):
         body.add_widget(make_table(["날짜", "지수", "거래", "손익", "누적"], rows, [56, 62, 40, 84, 90], fit=fit,
                                    on_row=lambda j: self._day_trades(res["dates"][order[j]], trades[order[j]])))
 
-    def _chase_data(self, key):
-        """현재 결과에서 이 전략의 기록만 추격금지 재현값으로 바꾼 자료."""
-        base, run = self.trade_res, self._chase_run[1]
-        k = base["capital"] / run["capital"]
-        recs = {}
-        for d in base["market"]:
-            r = run["recs"].get(d["date"], {}).get(key)
-            if r is None:
-                raise ValueError("추격금지 재현값 없음: %s" % d["date"])
-            recs[d["date"]] = {key: dict(r, pnl=r["pnl"] * k, tr=[[t[0], t[1], t[2], t[3], t[4] * k] for t in r.get("tr", [])])}
-        return dict(base, recs=recs)
+    def _chase_key(self, key):
+        """메인 전략과 봇 전략은 같은 설정을 쓴다."""
+        import unified
+        return unified.BOT.get(key[2:], key) if key.startswith("M:") else key
 
-    def _set_detail_chase(self, key, name, opt, on):
-        import trading_opt
-        from kivy.uix.popup import Popup
-        full = self.trade_full
+    def _chase_off_names(self):
+        """추격금지를 해제한 전략의 engine 이름."""
+        import unified
+        return ({n for n, b in unified.BOT.items() if b in self.chase_off} |
+                {k[2:] for k in self.chase_off if k.startswith("M:")})
 
-        def show(err=None):
-            try:
-                if err:
-                    raise RuntimeError(err)
-                data = self._chase_data(key) if on else self.trade_res
-                self._fill_trade(key, name, trading_opt.optimize(data, key), False, opt, on)
-            except Exception as e:
-                traceback.print_exc()
-                self._notice("추격금지 적용 실패: %s" % e)
+    def _load_chase(self):
+        """chase_manual = {키: 적용 여부}(사용자가 고른 것), chase_auto = 자동 판정으로 해제한 키."""
+        self.chase_manual, self.chase_auto = {}, set()
+        try:
+            with open(os.path.join(self.user_data_dir, "chase_off.json"), encoding="utf-8") as f:
+                got = json.load(f)
+            if isinstance(got, list):          # 종전 형식: 수동 해제 목록
+                got = {"manual": {k: False for k in got}}
+            self.chase_manual = {k: bool(v) for k, v in got.get("manual", {}).items() if k not in CHASE_COMBINED}
+            self.chase_auto = set(got.get("auto", [])) - CHASE_COMBINED
+        except Exception:
+            pass
+        self._sync_chase()
 
-        if not on or getattr(self, "_chase_run", (None,))[0] is full:
-            show()
-            return
-        popup = Popup(title="추격금지 재현 중", content=_wrap("처음 한 번은 몇 분 걸릴 수 있습니다.", 13, C_TEXT),
-                      size_hint=(0.9, 0.3), auto_dismiss=False)
-        popup.open()
+    def _sync_chase(self):
+        """수동 선택이 있으면 그것을, 없으면 자동 판정을 따른다."""
+        self.chase_off = ({k for k in self.chase_auto if self.chase_manual.get(k) is not True} |
+                          {k for k, on in self.chase_manual.items() if not on})
 
-        def work():
-            err = None
-            try:
-                run = unified.run_all(full["path"], delay=full["delay"], slip=full["slip"],
-                                      cache_dir=self.user_data_dir, chase=True)
-                self._chase_run = (full, run)
-            except BaseException as e:
-                traceback.print_exc()
-                err = "%s: %s" % (type(e).__name__, e)
+    def _save_chase(self):
+        self._sync_chase()
+        try:
+            with open(os.path.join(self.user_data_dir, "chase_off.json"), "w", encoding="utf-8") as f:
+                json.dump({"manual": self.chase_manual, "auto": sorted(self.chase_auto)}, f)
+        except Exception:
+            traceback.print_exc()
 
-            def done(dt):
-                popup.dismiss()
-                show(err)
-            Clock.schedule_once(done)
+    def _auto_chase(self, path, delay, slip, say):
+        """앞뒤 절반 모두 OFF 가 나은 전략을 해제로 판정해 저장. 반환: 재현 결과 {True/False: run}."""
+        import unified
+        off, runs = unified.auto_chase(path, delay, slip, cache_dir=self.user_data_dir, progress=say)
+        self.chase_auto = off - CHASE_COMBINED
+        self._save_chase()
+        return runs
 
-        keep_awake.Thread(target=work, daemon=True).start()
+    def _toggle_chase(self, key, name, best, opt):
+        ck = self._chase_key(key)          # 자동 -> 수동 적용 -> 수동 해제 -> 자동
+        now = self.chase_manual.get(ck)
+        if now is None:
+            self.chase_manual[ck] = True
+        elif now:
+            self.chase_manual[ck] = False
+        else:
+            del self.chase_manual[ck]
+        self._save_chase()
+        self._fill_trade(key, name, best, False, opt)
+        self._notice("저장했습니다. 메인화면과 전체전략을 다시 실행하면 손익에 적용됩니다.")
 
     def _night_file(self):
         return os.path.join(self.user_data_dir, "night_opt.json")
@@ -2087,7 +2146,7 @@ class BacktestApp(App):
             self._notice("설정 저장 실패: %s" % e)
 
     def _fill_night(self, name, rule=0, skip=False, full=False):
-        """종가외기30 상세분석. rule 0=둘 다, 1=외기만, 2=30분만. skip=충돌 시 매수금지, full=단독 신호 전액."""
+        """종가외기30 상세분석. rule 0=둘 다, 1=외기만, 2=30분만. skip=단독 신호도 매수, full=단독 신호 전액."""
         import trading_bridge
         key = "M:" + (("D", "규칙1", "규칙2")[rule] if rule else "D2x1" if full else "D2" if skip else "D")
         card = _column(spacing=6, padding=dp(14))
@@ -2107,12 +2166,12 @@ class BacktestApp(App):
             row.add_widget(b)
 
         button("%s\n매매" % ("외기+30분", "외기만", "30분만")[rule], rule != 0, ((rule + 1) % 3, False, False))
-        button("반대방향\n매수금지", skip, None if rule else (0, not skip, False))
+        button("단독신호\n매수", skip, None if rule else (0, not skip, False))
         button("단독신호\n전액매수", full, (0, True, not full) if skip else None)
         keep = _btn("저장", C_BTN, radius=10, font_size=sp(11))
         keep.bind(on_release=lambda *_: self._save_night([rule, skip, full]))
         row.add_widget(keep)
-        card.add_widget(_wrap("파란 버튼 = 적용. 전액매수는 매수금지를 켠 뒤 선택되며, 매수금지는 외기+30분에서만 선택됩니다. 실매매 미지원.", 11, C_MUTED))
+        card.add_widget(_wrap("파란 버튼 = 적용. 기본은 두 신호가 같은 방향일 때만 매수. 전액매수는 단독신호 매수를 켠 뒤 선택되며, 둘 다 외기+30분에서만 선택됩니다. 실매매 미지원.", 11, C_MUTED))
         self._fill_main(key, name, card, "종가에 사서 다음 날 시가에 매도")
 
     def _fill_main(self, key, name, option_card=None, desc=None):
@@ -2742,7 +2801,7 @@ class BacktestApp(App):
             self.set_status("분석 구간 날짜가 올바르지 않습니다. 달력에서 다시 고르세요")
             return
         ex["start_date"], ex["end_date"] = st or None, en or None
-        ex.update(chase=self.chase, slots={n: list(self.combos[n]) for n in engine.SLOTS}, extra=dict(self.extra))
+        ex.update(chase=self.chase, chase_off=self._chase_off_names(), slots={n: list(self.combos[n]) for n in engine.SLOTS}, extra=dict(self.extra))
         self.run_btn.disabled = True
         self.copy_btn.disabled = True
         self.pick_btn.disabled = True
@@ -2793,8 +2852,10 @@ class BacktestApp(App):
             if need & {"1", "2", "1+2", "B-1", "B-2", "B-3"} or not need & set(unified.BOT):
                 need.add("B")
             x = self.exec_opt
+            runs = self._auto_chase(path, x["delay"], x["slip"], prog)
+            x["chase_off"] = self._chase_off_names()
             swap = unified.build(path, [k for k in BEST_POOL if k in need], x["delay"], x["slip"], x["chase"],
-                                 cache_dir=self.user_data_dir, progress=prog)
+                                 cache_dir=self.user_data_dir, progress=prog, off=x["chase_off"], runs=runs)
             prog("계산 중...")
             res = engine.run_backtest(raw, opts, override=swap, progress=prog, capital=self.caps, best=self.best, auto=self.auto, auto_pool=(POOL if self.auto else None), auto_main=self.auto_main,
                                       max_entries=live_rules.MAX_ENTRIES, **self.exec_opt)
@@ -3222,7 +3283,7 @@ class BacktestApp(App):
         self.top.add_widget(hero)
         self.top.add_widget(box)
         SUB = {"B": "4전략 합산", "B-1": "1개외기 수급 추종", "B-2": "2개반외기 수급 30분 변화", "B-3": "3개반증감 개인 반대·손절", "B-4": "4지수1.0%", "1": "수급4개 + 지수0.2% 전환", "2": "추격금지", "1+2": "추격금지 + 지수0.2% 전환", "A1": "09:30·30분·1.0%", "A2": "09:30·3분·0.2%",
-               "D": "종가→익일 시가", "D2": "불일치 시 매수금지", "D2x1": "종가D2 단독신호 1배", "규칙1": "종가D 외기 단독", "규칙2": "종가D 30분 단독", "pce": "개인수급 반대 3창", "최적": " & ".join(map(L, best)) or "균등 평균"}
+               "D": "종가→익일 시가", "D2": "단독신호 절반 매수", "D2x1": "종가D2 단독신호 1배", "규칙1": "종가D 외기 단독", "규칙2": "종가D 30분 단독", "pce": "개인수급 반대 3창", "최적": " & ".join(map(L, best)) or "균등 평균"}
         SUB.update({n: " & ".join(map(L, v)) for n, v in res.get("slots", {}).items()})
         self.top.add_widget(_text("전략 수익 순위", 15, C_GOLD, h=26, bold=True))
         for i, s in enumerate(sorted(shown, key=lambda k: -res["summary"][k]["total"]), 1):
