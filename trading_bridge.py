@@ -432,6 +432,7 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
     _closes.clear()
     _etf_close.clear()
     m, data = _load(), load_data(path, progress, cache_dir)
+    m.FILTER_FLOW_SAME, m.FILTER_CONS_IDX = engine.FILTER_FLOW_SAME, engine.FILTER_CONS_IDX      # 화면 설정
     dates = sorted(d for d in data if d >= m.RB_DATA_START)
     if not dates:
         raise ValueError("재현할 날짜가 없습니다: %s" % path)
@@ -448,7 +449,8 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
     # 날짜별 결과 저장: 중간에 끊겨도 이어서, 다음 실행은 새 날짜만 계산(코드나 앞 날짜가 바뀌면 다시 계산)
     here = os.path.dirname(os.path.abspath(__file__))
     # pickle 은 읽을 때 코드를 실행할 수 있어 자료 폴더(공용)가 아닌 앱 전용 폴더에만 둔다
-    cache_path = os.path.join(cache_dir or here, os.path.basename(os.path.abspath(path)) + ".d%ds%d%s.trading_cache.pkl" % (delay, slip, "c" if chase else ""))
+    cache_path = os.path.join(cache_dir or here, os.path.basename(os.path.abspath(path)) + ".d%ds%d%s%s.trading_cache.pkl" % (delay, slip, "c" if chase else "",
+                              "f%d%d" % (engine.FILTER_FLOW_SAME, engine.FILTER_CONS_IDX)))
     try:
         with open(cache_path, "rb") as f:
             cache = pickle.load(f)

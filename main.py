@@ -502,6 +502,10 @@ class Chip(ToggleButton):
         return self.state == "down"
 
 
+class TapRow(ButtonBehavior, BoxLayout):
+    """누를 수 있는 한 줄."""
+
+
 def _btn(text, bg, **kw):
     return RButton(bg, text=text, **kw)
 
@@ -1293,6 +1297,7 @@ class BacktestApp(App):
         saved0 = self._load_caps()
         self.chase = True          # 추격금지(지수 +1%) 기본 적용
         self._load_chase()                           # 전략별 해제(자동 판정 + 수동)
+        self._load_filters()
         self.trade_amount = int(saved0.get("_amount100") or 1000000)          # 기본 100만원. 변경 전에 저장한 값은 쓰지 않는다
         self.combos = {n: list(k for k in saved0.get("_best" + n[2:], ["B", "A1"] if n == "최적" else []) if k in BEST_POOL or k.startswith("X:")) for n in SLOT_NAMES}
         self.slot, self.checks, self.best_chips, self._chip_lock = "최적", {}, {}, False
@@ -1327,13 +1332,6 @@ class BacktestApp(App):
         root.add_widget(mgrid)
         self.auto_box = _column(spacing=6)            # 선택한 기준의 5위 구성이 여기(선택지 아래)에 표시됨
         root.add_widget(self.auto_box)
-        on = self._load_opt_apply()
-        self.opt_chip = Chip("opt", on=on, title="매매옵션 적용 " + ("ON" if on else "OFF"), size_hint_y=None, height=dp(44))
-        self.opt_chip.bind(state=self._save_opt_apply)
-        root.add_widget(self.opt_chip)
-        self.unfreeze_btn = _btn("채택 고정 해제", C_BTN, radius=10, size_hint_y=None, height=dp(36))
-        self.unfreeze_btn.bind(on_release=self._clear_frozen)
-        root.add_widget(self.unfreeze_btn)
 
         self.run_btn = RunButton(text="실행", bold=True, font_size=sp(14), size_hint_x=1.0)
         self.run_btn.bind(on_release=self.on_run)
@@ -1910,6 +1908,18 @@ class BacktestApp(App):
         head = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
         head.add_widget(_text("전체전략 상세분석", 17, C_TEAL, bold=True))
         outer.add_widget(head)
+        opts = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(6))
+        on = self._load_opt_apply()
+        self.opt_chip = Chip("opt", on=on, title="매매옵션 적용 " + ("ON" if on else "OFF"))
+        self.opt_chip.font_size = sp(12)
+        self.opt_chip.bind(state=self._save_opt_apply)
+        opts.add_widget(self.opt_chip)
+        self.unfreeze_btn = _btn("채택 고정 해제", C_BTN, radius=10, font_size=sp(11))
+        self.unfreeze_btn.halign = "center"
+        self.unfreeze_btn.bind(on_release=self._clear_frozen)
+        opts.add_widget(self.unfreeze_btn)
+        outer.add_widget(opts)
+        self._show_frozen()
         self.tdetail_scroll = ScrollView(do_scroll_x=False, bar_width=0)
         self.tdetail_body = _column(spacing=10, padding=[0, 0, 0, dp(22)])
         self.tdetail_scroll.add_widget(self.tdetail_body)
@@ -1949,6 +1959,51 @@ class BacktestApp(App):
         self.sm.transition.direction = "left"
         self.sm.current = "tdetail"
 
+    def _load_filters(self):
+        """진입 필터 2개(백테스트). 저장값이 없으면 둘 다 ON."""
+        try:
+            with open(os.path.join(self.user_data_dir, "filters.json"), encoding="utf-8") as f:
+                flow, cons = json.load(f)
+        except Exception:
+            flow = cons = True
+        engine.FILTER_FLOW_SAME, engine.FILTER_CONS_IDX = bool(flow), bool(cons)
+
+    def _filter_buttons(self, card):
+        card.add_widget(_wrap("진입 필터 · 전체 전략 공통 (누르면 ON/OFF)", 11, C_MUTED))
+        row = BoxLayout(size_hint_y=None, height=dp(52), spacing=dp(6))
+        for i, (label, on) in enumerate((("개인·지수 동행 차단", engine.FILTER_FLOW_SAME),
+                                         ("합의 시 지수 역행 차단", engine.FILTER_CONS_IDX))):
+            b = _btn("%s\n%s" % (label, "적용" if on else "해제"), C_BLUE if on else C_BTN,
+                     radius=10, font_size=sp(11), line_height=1.15)
+            b.color = C_ON if on else C_TEXT
+            b.halign = "center"
+            b.bind(size=lambda x, sz: setattr(x, "text_size", (sz[0] - dp(4), None)))
+            b.bind(on_release=lambda _w, i=i: self._toggle_filter(i))
+            row.add_widget(b)
+        card.add_widget(row)
+
+    def _toggle_filter(self, i):
+        if self.run_btn.disabled or self.trade_run.disabled:
+            self._notice("계산이 끝난 뒤 바꿔 주세요.")
+            return
+        flags = [engine.FILTER_FLOW_SAME, engine.FILTER_CONS_IDX]
+        flags[i] = not flags[i]
+        engine.FILTER_FLOW_SAME, engine.FILTER_CONS_IDX = flags
+        try:
+            with open(os.path.join(self.user_data_dir, "filters.json"), "w", encoding="utf-8") as f:
+                json.dump(flags, f)
+        except Exception:
+            traceback.print_exc()
+        self.trade_res = self.trade_full = self.trade_combo = None      # 이전 설정의 결과가 섞이지 않게 비운다
+        self.trade_sel = set()
+        self._render_trading()
+        _set_badge(self.trade_badge, "다시 실행 필요", C_UP)
+        if self.res:
+            _set_badge(self.state_badge, "다시 실행 필요", C_UP)
+        self.sm.transition.direction = "right"
+        self.sm.current = "trading"
+        self._notice("필터를 바꿨습니다. 다시 실행하면 반영됩니다.")
+
     def _load_opt_apply(self):
         try:
             with open(os.path.join(self.user_data_dir, "opt_apply.json"), encoding="utf-8") as f:
@@ -1964,6 +2019,8 @@ class BacktestApp(App):
         except Exception:
             traceback.print_exc()
         self._sync_chase()
+        if self.sm.current == "tdetail":    # 비운 결과의 상세화면에 머물지 않는다
+            self.close_trade_detail()
         if self.trade_res:                  # 이전 설정의 결과가 섞이지 않게 비운다
             self.trade_res = self.trade_full = self.trade_combo = None
             self.trade_sel = set()
@@ -1994,14 +2051,23 @@ class BacktestApp(App):
         except Exception:
             traceback.print_exc()
 
+    def _show_frozen(self):
+        """버튼에 채택 고정 상태를 표시한다."""
+        n = len(self._load_frozen())
+        self.unfreeze_btn.text = "채택 고정 %d개\n누르면 해제" % n if n else "채택 고정 없음"
+        self.unfreeze_btn.color = C_ON if n else C_MUTED
+
     def _clear_frozen(self, *_):
         if os.path.exists(self._frozen_file()):
             os.remove(self._frozen_file())
+        self._show_frozen()
         self._notice("채택 고정을 해제했습니다. 다음 실행에서 다시 판정합니다.")
 
     def _lock_opt(self, *_):
         busy = self.run_btn.disabled or self.trade_run.disabled
         self.opt_chip.disabled = self.unfreeze_btn.disabled = busy
+        if not busy:
+            self._show_frozen()          # 실행에서 새로 고정된 값 반영
 
     def _opts_file(self):
         return os.path.join(self.user_data_dir, "detail_opts.json")
@@ -2064,6 +2130,7 @@ class BacktestApp(App):
             grid.add_widget(button(label if value is None else "%s\n%s" % (label, value), value is not None))
         if notes:
             card.add_widget(_wrap("\n".join(notes), 11, C_TEXT))
+        self._filter_buttons(card)
         import analysis as option_gate
         judged = option_gate.judge(self.trade_full, key)
         kind = "기본" if opt == trading_opt.DEFAULT else (
@@ -2118,7 +2185,7 @@ class BacktestApp(App):
         keep = _btn("저장", C_BTN, radius=10, font_size=sp(12))
         keep.bind(on_release=lambda *_: self._save_opt(key, opt))
         pick.add_widget(keep)
-        card.add_widget(pick)
+        body.add_widget(pick)
         body.add_widget(card)
 
         box = _column(spacing=10)
@@ -2286,6 +2353,7 @@ class BacktestApp(App):
         card.add_widget(grid)
         if notes:
             card.add_widget(_wrap("\n".join(notes), 11, C_TEXT))
+        self._filter_buttons(card)
         body.add_widget(card)
         if option_card is not None:
             body.add_widget(option_card)
@@ -2339,6 +2407,17 @@ class BacktestApp(App):
         outer.add_widget(self.detail_scroll)
         scr.add_widget(outer)
         return scr
+
+    def open_detail(self, key):
+        """메인 순위에서 누른 전략의 상세분석."""
+        if not self.res:
+            return
+        self.detail_key = key
+        self.detail_body.clear_widgets()
+        self._show_detail()
+        self.detail_scroll.scroll_y = 1
+        self.sm.transition.direction = "left"
+        self.sm.current = "detail"
 
     def close_detail(self):
         self.sm.transition.direction = "right"
@@ -3384,8 +3463,9 @@ class BacktestApp(App):
         for i, s in enumerate(sorted(shown, key=lambda k: -res["summary"][k]["total"]), 1):
             m_ = res["summary"][s]
             sp_ = res["splits"][s]
-            row = BoxLayout(size_hint_y=None, height=dp(74), padding=[dp(12), dp(7)], spacing=dp(8))
+            row = TapRow(size_hint_y=None, height=dp(74), padding=[dp(12), dp(7)], spacing=dp(8))
             _round(row, C_CARD, 10)
+            row.bind(on_release=lambda _w, key=s: self.open_detail(key))
             row.add_widget(_text(str(i), 15, C_TEAL, bold=True, size_hint_x=None, width=dp(22)))
             mid = BoxLayout(orientation="vertical")
             mid.add_widget(_text(L(s), 15, C_TEXT, bold=True, shorten=True))
