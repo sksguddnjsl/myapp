@@ -1133,7 +1133,7 @@ STRATEGY_MODE_S5U = "s5u"
 STRATEGY_MODE_A8 = "a8"
 # ⭐ 2026-10-21: A7a 외국인 순수 매매 추종(I=45, 개인반전확인, H12강도 2배 진입) - 같은 방식의 병행 매매 방식.
 STRATEGY_MODE_A7A = "a7a"
-STRATEGY_MODE_S15 = "s15"          # ⭐ 2026-12-09: 수급4개(1개외기·2개반외기·3개반증감·14 균등 4분할)
+STRATEGY_MODE_S15 = "s15"          # ⭐ 2026-12-09: 조합4개(1.개외기/수급·2.개반외기/수급·3.개반/수급·14 균등 4분할)
 STRATEGY_MODE_AMOM = "amom"        # ⭐ 2026-12-12: A 모멘텀 전환(백테스트 v10 §0·§2, strategy_amom.py)
 # ⭐ 2026-10-24: V 외국인+기관 합 vs 지수 괴리(역추세) + 개인반전확인 (I=10) - 리포트 2026-10-23 #3(H9청산) / #4(H11컷). 같은 방식의 병행 매매 방식.
 STRATEGY_MODE_VH9 = "vh9"
@@ -1428,38 +1428,38 @@ A7A_Z_MIN_N = 15                 # zd() 최소 표본 수
 A7A_BOOST_MULT = 2               # H12강도: 확신 구간 진입 배수(틀린 날은 손실도 이 배수) - 낮추려면 1 로 두면 H12 끔
 # 일 손실한도는 대시보드 "일일 손실한도"(loss_limit_a7a_krw)로 설정. 기본 0=미사용. 2배 진입이 있으므로 설정을 권장한다.
 
-# ⭐ 2026-12-09 신규: 수급4개 = 1개외기 · 2개반외기 · 3개반증감 · A1(2026-12-25 전략14 대체) 균등 4분할 (명세: 전략15_프롬프트_1530_개정14, 계산은 strategy15.py).
-#   4개 레그(s15a 1개외기 / s15b 2개반외기 / s15c 3개반증감 / s15d A1)는 각자 전용 원장을 갖고 독립 운용한다. 대시보드의 "수급4개" 행(S15_SUM_KEY)은 4개 레그의 합산 표시용이다(원장 없음).
+# ⭐ 2026-12-09 신규: 조합4개 = 1.개외기/수급 · 2.개반외기/수급 · 3.개반/수급 · A1(2026-12-25 전략14 대체) 균등 4분할 (명세: 전략15_프롬프트_1530_개정14, 계산은 strategy15.py).
+#   4개 레그(s15a 1.개외기/수급 / s15b 2.개반외기/수급 / s15c 3.개반/수급 / s15d A1)는 각자 전용 원장을 갖고 독립 운용한다. 대시보드의 "조합4개" 행(S15_SUM_KEY)은 4개 레그의 합산 표시용이다(원장 없음).
 #   켜고 끄기: 매매 방식(mode) "s15" 하나로 4개 레그를 함께 실매매(켬) / 가상매매(끔)한다(s15_enabled 파생).
 #   평가: 첫 데이터 분(t=0) 기준 t=30,60,...,360 (정상일 09:30~15:00, 30분 간격). 각 레그 신호/최소보유/일 손실한도는 strategy15.LEG_SPECS 참조.
-#   수량: 대시보드 "매매 고정수량"(수급4개 전체 규모) × S15_LEG_WEIGHT(0.25) = 레그당 수량(고정수량 4주면 레그당 1주, 1주 미만은 1주로 올림 - XF_CUT_QTY_MODE).
+#   수량: 대시보드 "매매 고정수량"(조합4개 전체 규모) × S15_LEG_WEIGHT(0.25) = 레그당 수량(고정수량 4주면 레그당 1주, 1주 미만은 1주로 올림 - XF_CUT_QTY_MODE).
 #   ⚠️ 명세와의 차이(실거래 제약): ① 체결은 평가 시각 직후 시장가(명세는 같은 분 종가·지연 0분) ② 마감 청산은 시스템 공통 15:25 전량청산(명세 15:30)
 #       ③ 1분 격자는 평가 시각 "이하" 마지막 표본(룩어헤드 없음 - 명세 12-16의 보수 기준에 가까움) ④ 비용은 실제 수수료/슬리피지(명세 편도 2bp 가정)
 #   ⚠️ 48거래일 표본으로 고른 파라미터이며 표본 안 성과는 낙관적이다(명세 8장). 평가 시작 시각(09:30 정렬)에 크게 의존한다. 처음엔 가상매매로 확인한 뒤 켜는 것을 권한다.
 try:
     import strategy15 as S15
     S15_AVAILABLE = True
-except Exception as _s15_err:          # 모듈이 없어도 나머지 전략은 종전대로 동작한다(수급4개만 쉼)
+except Exception as _s15_err:          # 모듈이 없어도 나머지 전략은 종전대로 동작한다(조합4개만 쉼)
     S15 = None
     S15_AVAILABLE = False
-    logger.warning(f"[수급4개] strategy15.py 로드 실패 - 수급4개 비활성: {_s15_err}")
+    logger.warning(f"[조합4개] strategy15.py 로드 실패 - 조합4개 비활성: {_s15_err}")
 S15_SUM_KEY = "s15"
-S15_LEG_KEYS = ("s15a", "s15b", "s15c", "s15d", "s15m")      # ⭐ 2026-12-12: s15m = 옵션 ① 의 A참조 레그(수급4개 합산 행에 포함)
-STRATEGY_NAME[S15_SUM_KEY] = "수급4개 (1개외기·2개반외기·3개반증감·4지수1.0% 균등)"
-STRATEGY_NAME["s15a"] = "수급4개-① 1개외기 (수익그룹 누적 · 보유90분)"
-STRATEGY_NAME["s15b"] = "수급4개-② 2개반외기 (개인반대 수익그룹 30분 · 보유90분)"
-STRATEGY_NAME["s15c"] = "수급4개-③ 3개반증감 (개인반대 30분 · 보유60분 · 한도200bp)"
-STRATEGY_NAME["s15d"] = "수급4개-④ 4지수1.0% (09:30 · 30분)"
+S15_LEG_KEYS = ("s15a", "s15b", "s15c", "s15d", "s15m")      # ⭐ 2026-12-12: s15m = 옵션 ① 의 A참조 레그(조합4개 합산 행에 포함)
+STRATEGY_NAME[S15_SUM_KEY] = "조합4개 (1.개외기/수급·2.개반외기/수급·3.개반/수급·4.지수/1.0% 균등)"
+STRATEGY_NAME["s15a"] = "조합4개-① 1.개외기/수급 (수익그룹 누적 · 보유90분)"
+STRATEGY_NAME["s15b"] = "조합4개-② 2.개반외기/수급 (개인반대 수익그룹 30분 · 보유90분)"
+STRATEGY_NAME["s15c"] = "조합4개-③ 3.개반/수급 (개인반대 30분 · 보유60분 · 한도200bp)"
+STRATEGY_NAME["s15d"] = "조합4개-④ 4.지수/1.0% (09:30 · 30분)"
 S15_LEG_WEIGHT = 0.25            # 레그당 수량 = 매매 고정수량 × 이 값(4분할 균등). 1.0 으로 두면 레그마다 고정수량 전체로 진입(4배 규모 주의)
 S15_LAST_EVAL_SEC = 15 * 3600 + 19 * 60      # 이 시각 이후 평가 없음(15:25 전량청산 전)
 S15_SLOT_LAG_SEC = 120           # 평가 시각 이후 이 초 안에 표본이 없거나 주문이 막혀 있으면 그 평가는 건너뜀
 S15_COST_FRAC = 0.0002           # 손실한도 판정용 비용 가정(편도 2bp, 명세 2장) - 실제 수수료와 무관한 신호 판정용 값
 
-# ⭐ 2026-12-12 신규: ① A 모멘텀 전환 전략(amom) 실매매  ② 수급4개(B) 선택 옵션 ①+② (백테스트 프롬프트 v10 §5-2·§5-3)
+# ⭐ 2026-12-12 신규: ① A 모멘텀 전환 전략(amom) 실매매  ② 조합4개(B) 선택 옵션 ①+② (백테스트 프롬프트 v10 §5-2·§5-3)
 #   - A 모멘텀 전환: 기준시각 T0 의 KODEX200 대비 모멘텀 < 0 → 인버스, ≥ K → KODEX200, 사이는 유지. 지수필터 ON 이면 지수 < 전일종가일 때 KODEX200 금지(= 인버스).
 #     계산은 strategy_amom.py(순수 함수, 2026-12-12 51거래일 백테스트로 A1/A2/A3 기준값 원 단위 재현). 기본값 = A2(09:30 / 3분 / K 0.2% / 지수필터 ON).
 #     켜고 끄기: 매매 방식(mode) "amom"(amom_enabled 파생) 켬=실매매 / 끔=가상매매. 수량 = 대시보드 "매매 고정수량"(전액, 배수 1).
-#   - 수급4개 옵션(settings.s15_opts, 기본 모두 꺼짐 = 종전 수급4개와 완전히 같다):
+#   - 조합4개 옵션(settings.s15_opts, 기본 모두 꺼짐 = 종전 조합4개와 완전히 같다):
 #       chase(②): 평가 시각 t 의 시가 대비 지수 등락(지수[t]/지수[0]-1) ≥ chase_bp(기본 100bp)이고 신호가 KODEX200 이면 신규 매수 차단(목표 0). 이미 KODEX200 보유 중이면 유지. 인버스는 차단 안 함. 4개 레그 모두 적용.
 #       a_blend(①): 전일 B(s15a~s15d) 일손익 < 0 이면 당일 A2 를 a_blend_w(기본 50%) + B 를 (1-w) 로 섞는다. A 몫은 전용 레그 s15m(전용 원장)이 매매한다. 판정은 하루 한 번 고정(룩어헤드 없음).
 #       ①+② 둘 다 켜면 ① 판정은 ② 가 적용된 B 의 전일 손익 기준(실제 운용한 기록이므로 자동으로 그렇게 됨).
@@ -1471,17 +1471,17 @@ try:
 except Exception as _am_err:           # 모듈이 없어도 나머지 전략은 종전대로 동작한다(A 전략과 옵션 ① 만 쉼)
     AM = None
     AM_AVAILABLE = False
-    logger.warning(f"[A전략] strategy_amom.py 로드 실패 - A 전략/수급4개 옵션 ① 비활성: {_am_err}")
+    logger.warning(f"[A전략] strategy_amom.py 로드 실패 - A 전략/조합4개 옵션 ① 비활성: {_am_err}")
 AMOM_KEY = "amom"
 S15M_KEY = "s15m"
 S15_B_LEG_KEYS = ("s15a", "s15b", "s15c", "s15d")      # ① 의 "전일 B 일손익" = 이 4개 레그 합(s15m 제외)
-STRATEGY_NAME[AMOM_KEY] = "지수0.2% (T0 기준 KODEX200 → 인버스/KODEX200)"
-STRATEGY_NAME[S15M_KEY] = "수급4개-⑤ A참조 (옵션① 전일 B<0 → 지수0.2% 혼합)"
+STRATEGY_NAME[AMOM_KEY] = "지수/0.2% (T0 기준 KODEX200 → 인버스/KODEX200)"
+STRATEGY_NAME[S15M_KEY] = "조합4개-⑤ A참조 (옵션① 전일 B<0 → 지수/0.2% 혼합)"
 AMOM_PARAMS_DEFAULT = {"t0": "09:30", "interval": 3, "k": 0.2, "idx_filter": True}     # A2
 S15_OPTS_DEFAULT = {"chase": False, "chase_bp": 100, "a_blend": False, "a_blend_w": 0.5}
 S15_OPTS_BP_RANGE = (10, 1000)
 S15_OPTS_W_RANGE = (0.1, 0.9)
-AMOM_LAST_EVAL_SEC = 15 * 3600 + 19 * 60       # 이 시각 이후 체크 없음(15:25 전량청산 전, 수급4개와 같음)
+AMOM_LAST_EVAL_SEC = 15 * 3600 + 19 * 60       # 이 시각 이후 체크 없음(15:25 전량청산 전, 조합4개와 같음)
 AMOM_SLOT_LAG_SEC = 120
 
 # ⭐ 2026-10-24 신규: "V|외+기합 vs 지수 괴리(역추세)|I=10|개인반전확인" 2종 (상세 백테스트 리포트 2026-10-23, 18거래일, #3 등급 B* / #4 등급 C -
@@ -1698,10 +1698,10 @@ _PCE_BASE = {"kind": "pce", "interval": 10, "first_eval": "09:50:00", "last_eval
              "grid_w": (30, 45, 60), "grid_l": (20, 30, 45), "corr_max": 0.0, "mom_match": False, "mom_window": 0,
              "loss_on": True, "loss_limit_pct": 1.5, "rebal_min_frac": 0.10,
              "hold_min": 0}                    # ⭐ 2026-11-22: 설정별 최소 보유(분, 0=끔). pce/pcs/pcw 는 종전 동작(끔) 유지, pcm/pcn/pc8 은 30(아래)
-V_VARIANTS["pce"] = {**_PCE_BASE, "short": "개반3", "pce_mode": "base"}
+V_VARIANTS["pce"] = {**_PCE_BASE, "short": "개반/3구간", "pce_mode": "base"}
 V_VARIANTS["pcs"] = {**_PCE_BASE, "short": "앙상블+중지", "pce_mode": "stop"}
 V_VARIANTS["pcw"] = {**_PCE_BASE, "short": "앙상블+비례", "pce_mode": "prop"}
-STRATEGY_NAME["pce"] = "개반3 (개인반대 앙상블 W30·45·60 x L20·30·45 9설정 평균)"
+STRATEGY_NAME["pce"] = "개반/3구간 (개인반대 앙상블 W30·45·60 x L20·30·45 9설정 평균)"
 STRATEGY_NAME["pcs"] = "개인반대 앙상블+중지 9설정 평균, 설정별 상관>0 중지"
 STRATEGY_NAME["pcw"] = "개인반대 앙상블+비례 9설정 평균, 비중 clip(-상관,0,1)"
 
@@ -2146,9 +2146,9 @@ def _default_strategy_settings() -> dict:
             "a8_enabled": False,
             # ⭐ 2026-10-21 신규: A7a 사용 여부 - mode == "a7a"에서 파생
             "a7a_enabled": False,
-            # ⭐ 2026-12-09 신규: 수급4개 사용 여부 - mode == "s15"에서 파생(4개 레그 일괄)
+            # ⭐ 2026-12-09 신규: 조합4개 사용 여부 - mode == "s15"에서 파생(4개 레그 일괄)
             "s15_enabled": False,
-            # ⭐ 2026-12-12 신규: A 모멘텀 전환 사용 여부(mode == "amom" 에서 파생) + 파라미터(기본 A2) / 수급4개 선택 옵션 ①+②(기본 꺼짐)
+            # ⭐ 2026-12-12 신규: A 모멘텀 전환 사용 여부(mode == "amom" 에서 파생) + 파라미터(기본 A2) / 조합4개 선택 옵션 ①+②(기본 꺼짐)
             "amom_enabled": False,
             "amom_params": dict(AMOM_PARAMS_DEFAULT),
             "s15_opts": dict(S15_OPTS_DEFAULT),
@@ -2208,7 +2208,7 @@ def _sanitize_amom_params(raw) -> dict:
 
 
 def _sanitize_s15_opts(raw) -> dict:
-    """⭐ 2026-12-12: 수급4개 선택 옵션 ①+②. 알 수 없는 값/범위 밖 값은 기본값(꺼짐/100bp/50%)."""
+    """⭐ 2026-12-12: 조합4개 선택 옵션 ①+②. 알 수 없는 값/범위 밖 값은 기본값(꺼짐/100bp/50%)."""
     out = dict(S15_OPTS_DEFAULT)
     if not isinstance(raw, dict):
         return out
@@ -3129,7 +3129,7 @@ def strategy_mode_desc(mode: str) -> str:
     if mode == STRATEGY_MODE_AMOM:
         return "A 모멘텀 전환: 기준시각 T0 의 KODEX200 대비 모멘텀 < 0 → 인버스, ≥ K → KODEX200, 사이는 유지(지수필터 ON 이면 지수 < 전일종가일 때 KODEX200 금지, 기본 A2 = 09:30/3분/0.2%/ON)"
     if mode == STRATEGY_MODE_S15:
-        return "수급4개: 1개외기·2개반외기·3개반증감·A1 균등 4분할(30분 평가, 기본 09:30~15:00 · 시작시각은 대시보드 설정, 레그별 최소보유 · 3개반증감 한도 200bp, 레그당 고정수량×0.25)"
+        return "조합4개: 1.개외기/수급·2.개반외기/수급·3.개반/수급·A1 균등 4분할(30분 평가, 기본 09:30~15:00 · 시작시각은 대시보드 설정, 레그별 최소보유 · 3.개반/수급 한도 200bp, 레그당 고정수량×0.25)"
     if mode == STRATEGY_MODE_VH9:
         return "V 외국인+기관 합 vs 지수 괴리 역추세(I=10, 개인반전확인, H9청산: 반대 신호는 청산만 하고 다음 평가에서 재진입)"
     if mode == STRATEGY_MODE_VH11:
@@ -7347,7 +7347,7 @@ def _build_strategy_summary(prices: Optional[dict] = None) -> dict:
             direction = "follow"
             name = STRATEGY_NAME[key]
         elif key in S15_LEG_KEYS:
-            # ⭐ 2026-12-09 신규: 수급4개 4개 레그는 mode == "s15"에서 파생된 s15_enabled 로만 켜고 끈다.
+            # ⭐ 2026-12-09 신규: 조합4개 4개 레그는 mode == "s15"에서 파생된 s15_enabled 로만 켜고 끈다.
             enabled = bool(cfg.get("s15_enabled"))
             direction = "follow"
             name = STRATEGY_NAME[key]
@@ -7395,7 +7395,7 @@ def _build_strategy_summary(prices: Optional[dict] = None) -> dict:
         total["wins"] += st["wins"]
         total["losses"] += st["losses"]
     _s15_legs = [r for r in rows if r["key"] in S15_LEG_KEYS]
-    if _s15_legs:         # ⭐ 2026-12-09: 수급4개 합산 행(4개 레그 합) - 표시 전용. 종합(total)은 레그가 이미 반영하므로 여기서는 더하지 않는다.
+    if _s15_legs:         # ⭐ 2026-12-09: 조합4개 합산 행(4개 레그 합) - 표시 전용. 종합(total)은 레그가 이미 반영하므로 여기서는 더하지 않는다.
         rows.append({
             "key": S15_SUM_KEY, "name": STRATEGY_NAME[S15_SUM_KEY], "virtual": all(r["virtual"] for r in _s15_legs),
             "enabled": bool(cfg.get("s15_enabled")), "direction": "follow",
@@ -7479,7 +7479,7 @@ _daily_stats_lock = threading.RLock()
 
 
 def _s15_days_view(days: dict) -> dict:
-    """일별 통계(days)에 날짜별 수급4개 합산 기록(S15_SUM_KEY = 4개 레그 합)을 합성한 사본. 합성 기록은 virtual=True 로 표시해 종합 행 합산에서 빠지게 한다."""
+    """일별 통계(days)에 날짜별 조합4개 합산 기록(S15_SUM_KEY = 4개 레그 합)을 합성한 사본. 합성 기록은 virtual=True 로 표시해 종합 행 합산에서 빠지게 한다."""
     out = {}
     for d, rec_map in days.items():
         legs = [rec_map[k] for k in S15_LEG_KEYS if isinstance(rec_map, dict) and k in rec_map]
@@ -7502,7 +7502,7 @@ def _attach_daily_stats_impl(date_str: str, rows: list, total: Optional[dict] = 
     days = _load_daily_stats()
     today = days.setdefault(date_str, {})
     for r in rows:
-        if r["key"] == S15_SUM_KEY:        # ⭐ 2026-12-09: 수급4개 합산 행은 저장하지 않는다(레그 기록이 이미 종합에 들어감). 통계는 아래 view 에서 합성.
+        if r["key"] == S15_SUM_KEY:        # ⭐ 2026-12-09: 조합4개 합산 행은 저장하지 않는다(레그 기록이 이미 종합에 들어감). 통계는 아래 view 에서 합성.
             continue
         active = bool(r["trades"] or r["orders"] or r["total"] or r["kospi200_qty"] or r["inverse_qty"])
         if active:
@@ -7524,7 +7524,7 @@ def _attach_daily_stats_impl(date_str: str, rows: list, total: Optional[dict] = 
             _daily_stats["mtime"] = _daily_stats_mtime()
         except Exception as e:
             logger.warning(f"[일별통계] 저장 실패(무시): {e}")
-    view = _s15_days_view(days)           # ⭐ 2026-12-09: 수급4개 합산 기록을 합성(virtual=True 라 종합 합산에서는 제외됨)
+    view = _s15_days_view(days)           # ⭐ 2026-12-09: 조합4개 합산 기록을 합성(virtual=True 라 종합 합산에서는 제외됨)
     for r in rows:
         recs = [d[r["key"]] for d in view.values() if r["key"] in d]
         w = sum(x.get("wins", 0) for x in recs)
@@ -12429,9 +12429,9 @@ def _a8_tick_guarded(kis) -> None:
 
 
 # ---------------------------------------------------------------
-# ⭐ 2026-12-09 신규: 수급4개 실매매 엔진 (1개외기·2개반외기·3개반증감·14 4개 레그, 레그별 전용 원장 s15a~s15d).
+# ⭐ 2026-12-09 신규: 조합4개 실매매 엔진 (1.개외기/수급·2.개반외기/수급·3.개반/수급·14 4개 레그, 레그별 전용 원장 s15a~s15d).
 #   A8 과 같은 뼈대: 1분 표본 이력 → 평가 시각(t=30,60,...)마다 하루 한 번 처리(s15_state.json, 재시작해도 중복 주문 없음) → _b8b_open/_b8b_close 로 주문.
-#   레그별 최소보유(분)·일 손실한도(3개반증감 200bp, 매 틱 감시)는 strategy15.py 의 allowed_change / loss_hit 를 그대로 쓴다(백테스트와 같은 판정).
+#   레그별 최소보유(분)·일 손실한도(3.개반/수급 200bp, 매 틱 감시)는 strategy15.py 의 allowed_change / loss_hit 를 그대로 쓴다(백테스트와 같은 판정).
 # ---------------------------------------------------------------
 S15_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "s15_state.json")
 _s15_state = {"date": None, "done": {}, "t0": None, "legs": {}, "blend": None}
@@ -12457,10 +12457,10 @@ def _s15_load_state(today_str: str) -> dict:
                     st["blend"] = raw["blend"]                    # ⭐ 2026-12-12: 옵션 ① 당일 판정(하루 한 번 고정)
                 _stuck = [k for k, v in st["done"].items() if v == "in_progress"]
                 if _stuck:
-                    logger.error(f"[수급4개] 이전 실행이 주문 처리 중 중단된 슬롯 {_stuck} - 중복 방지로 재처리하지 않음. 계좌/원장 수동 확인 필요")
-                    notify_alert("error", f"수급4개 슬롯 {_stuck} 처리 중 중단됨 - 계좌/원장 확인 필요")
+                    logger.error(f"[조합4개] 이전 실행이 주문 처리 중 중단된 슬롯 {_stuck} - 중복 방지로 재처리하지 않음. 계좌/원장 수동 확인 필요")
+                    notify_alert("error", f"조합4개 슬롯 {_stuck} 처리 중 중단됨 - 계좌/원장 확인 필요")
     except Exception as e:
-        logger.warning(f"[수급4개] 상태 복원 실패(빈 상태로 시작): {e}")
+        logger.warning(f"[조합4개] 상태 복원 실패(빈 상태로 시작): {e}")
     _s15_state = st
     return st
 
@@ -12469,7 +12469,7 @@ def _s15_save_state() -> None:
     try:
         _atomic_write_json(S15_STATE_FILE, _s15_state, fsync=True, ensure_ascii=False)
     except Exception as e:
-        logger.warning(f"[수급4개] 상태 저장 실패(무시): {e}")
+        logger.warning(f"[조합4개] 상태 저장 실패(무시): {e}")
 
 
 def _s15_mark_done(slot_sec: int, result: str, save: bool = True) -> None:
@@ -12483,7 +12483,7 @@ def _s15_leg(leg: str) -> dict:
 
 
 def _s15_start_offset():
-    """⭐ 2026-12-09: 대시보드 수급4개 시작시각(strategy_params.s15.start_time, "HH:MM") → 첫 평가 분 인덱스(09:30 = 30).
+    """⭐ 2026-12-09: 대시보드 조합4개 시작시각(strategy_params.s15.start_time, "HH:MM") → 첫 평가 분 인덱스(09:30 = 30).
     미지정이면 None(기본 t=30). 형식이 틀리거나 09:01~15:00 밖이면 무시하고 기본값."""
     try:
         raw = ((get_strategy_settings().get("strategy_params") or {}).get(S15_SUM_KEY) or {}).get("start_time")
@@ -12493,9 +12493,9 @@ def _s15_start_offset():
         off = int(m.group(1)) * 60 + int(m.group(2)) - 9 * 60 if m else None
         if off is not None and 1 <= off <= S15.EVAL_LAST:
             return off
-        logger.debug(f"[수급4개] 시작시각 {raw!r} 무시(09:01~15:00) - 기본값 사용")
+        logger.debug(f"[조합4개] 시작시각 {raw!r} 무시(09:01~15:00) - 기본값 사용")
     except Exception as e:
-        logger.debug(f"[수급4개] 시작시각 조회 실패 - 기본값 사용: {e}")
+        logger.debug(f"[조합4개] 시작시각 조회 실패 - 기본값 사용: {e}")
     return None
 
 
@@ -12510,7 +12510,7 @@ def _s15_slots(t0: int, start_off=None) -> list:
 
 
 def _s15_build(points: list, upto_sec: int):
-    """1분 이력 → 수급4개 격자. 분 인덱스 t=0 은 09:00 이후 첫 표본의 분(명세 1장), 각 분은 그 분 시작 시각 이하의 마지막 표본(룩어헤드 없음).
+    """1분 이력 → 조합4개 격자. 분 인덱스 t=0 은 09:00 이후 첫 표본의 분(명세 1장), 각 분은 그 분 시작 시각 이하의 마지막 표본(룩어헤드 없음).
     지수/ETF 가격이 0 이하/없음이면 앞 값으로 채우고 앞쪽 결측은 첫 유효값으로 채운다. 반환: {"g": {"p","f","o","x"}, "k": [...], "v": [...], "t0", "n"} 또는 None."""
     rows = []
     for pt in points or []:
@@ -12599,7 +12599,7 @@ def _s15_sync_leg(ledger: dict, leg: str) -> int:
 
 
 def _s15_loss_scan(kis) -> None:
-    """3개반증감 레그(s15c)의 일 손실한도(200bp): 보유 중이면 매 틱, 진입 다음 분부터 현재 분까지 평가손익(실현+평가) <= -한도 인지 본다.
+    """3.개반/수급 레그(s15c)의 일 손실한도(200bp): 보유 중이면 매 틱, 진입 다음 분부터 현재 분까지 평가손익(실현+평가) <= -한도 인지 본다.
     발동하면 즉시 청산하고 그날 그 레그는 재진입하지 않는다(명세 2장). 청산이 미확인이면 10초 뒤 다시 시도한다."""
     global _s15_stop_retry_after
     leg = "s15c"
@@ -12633,7 +12633,7 @@ def _s15_loss_scan(kis) -> None:
             break
     if hit_i is None:
         return
-    ledger = _load_strategy_ledger()      # 3개반증감 손절은 '매매 중지' 중에도 동작한다
+    ledger = _load_strategy_ledger()      # 3.개반/수급 손절은 '매매 중지' 중에도 동작한다
     cur = _s15_sync_leg(ledger, leg)
     if cur == 0:
         return
@@ -12654,7 +12654,7 @@ def _s15_loss_scan(kis) -> None:
 
 
 def _s15_tick_impl(kis) -> None:
-    """메인 루프(1~2초)에서 호출. ① 3개반증감 레그 손실한도 감시 ② 평가 시각이 되면 1분 이력으로 4개 레그 신호를 계산해 레그별로 매매한다."""
+    """메인 루프(1~2초)에서 호출. ① 3.개반/수급 레그 손실한도 감시 ② 평가 시각이 되면 1분 이력으로 4개 레그 신호를 계산해 레그별로 매매한다."""
     global _s15_retry_after
     if not S15_AVAILABLE:
         return
@@ -12679,7 +12679,7 @@ def _s15_tick_impl(kis) -> None:
         state["t0"] = t0
         _s15_save_state()
         if t0 > 0:
-            logger.warning(f"[수급4개] 오늘 첫 데이터 {_b8b_hms(9 * 3600 + t0 * 60)} - 분 인덱스 t=0 을 그 시각으로 잡아 평가 시각이 {t0}분 뒤로 밀림(명세 1장)")
+            logger.warning(f"[조합4개] 오늘 첫 데이터 {_b8b_hms(9 * 3600 + t0 * 60)} - 분 인덱스 t=0 을 그 시각으로 잡아 평가 시각이 {t0}분 뒤로 밀림(명세 1장)")
     due = [s for s in _s15_slots(t0, _s15_start_offset()) if s <= now_sec and _b8b_hms(s) not in state["done"]]
     if not due:
         return
@@ -12692,7 +12692,7 @@ def _s15_tick_impl(kis) -> None:
         for s_ in stale:
             _s15_mark_done(s_, "missed", save=False)
         _s15_mark_done(stale[-1], "missed")
-        logger.warning(f"[수급4개] 평가 시각 {len(stale)}건({_b8b_hms(stale[0])}~{_b8b_hms(stale[-1])})을 지나 건너뜀")
+        logger.warning(f"[조합4개] 평가 시각 {len(stale)}건({_b8b_hms(stale[0])}~{_b8b_hms(stale[-1])})을 지나 건너뜀")
         return
     slot = due[0]
 
@@ -12707,7 +12707,7 @@ def _s15_tick_impl(kis) -> None:
             eval_ts = ts
     if eval_ts is None or eval_ts - slot > S15_SLOT_LAG_SEC:
         if _halt_late_sec(slot, now_sec) > S15_SLOT_LAG_SEC:
-            logger.warning(f"[수급4개] {_b8b_hms(slot)} 평가용 표본이 없음(공백) - 이번 평가 건너뜀")
+            logger.warning(f"[조합4개] {_b8b_hms(slot)} 평가용 표본이 없음(공백) - 이번 평가 건너뜀")
             _s15_mark_done(slot, "no_sample")
         return
     ep = next((pt for pt in points if pt.get("t") and _secs(pt["t"]) == eval_ts), {})
@@ -12716,7 +12716,7 @@ def _s15_tick_impl(kis) -> None:
             _last_prices[sk] = float(ep[fk])
 
     bd = _s15_build(points, slot)          # 평가 시각 이하 표본만(룩어헤드 없음)
-    tag = f"[수급4개] {_b8b_hms(slot)}(표본 {_b8b_hms(eval_ts)})"
+    tag = f"[조합4개] {_b8b_hms(slot)}(표본 {_b8b_hms(eval_ts)})"
     if not bd or bd["t0"] != t0:
         logger.warning(f"{tag} 격자를 만들 수 없거나 t=0 이 바뀜(첫 표본 변화) - 이번 평가 건너뜀")
         _s15_mark_done(slot, "bad_grid")
@@ -12737,7 +12737,7 @@ def _s15_tick_impl(kis) -> None:
     try:
         _n = int(_safe_trade_qty_desc(1))
         if _n % 4 and not _blend.get("on"):
-            logger.warning(f"[수급4개] 고정수량 {_n}주는 4의 배수가 아님 → 레그당 {max(1, _n // 4)}주, 합계 {max(1, _n // 4) * 4}주(백테스트 4등분과 다름)")
+            logger.warning(f"[조합4개] 고정수량 {_n}주는 4의 배수가 아님 → 레그당 {max(1, _n // 4)}주, 합계 {max(1, _n // 4) * 4}주(백테스트 4등분과 다름)")
     except Exception:
         pass
     _opts = (get_strategy_settings().get("s15_opts") or S15_OPTS_DEFAULT)
@@ -12826,7 +12826,7 @@ def _s15_tick_impl(kis) -> None:
 
 
 def _s15_tick(kis) -> None:
-    """수급4개 켜짐=실매매, 꺼짐=가상매매(가상 원장). 실매매 이력이 있으면 가상은 건너뜀."""
+    """조합4개 켜짐=실매매, 꺼짐=가상매매(가상 원장). 실매매 이력이 있으면 가상은 건너뜀."""
     virt = not get_strategy_settings().get("s15_enabled")
     if virt:
         _led = _load_strategy_ledger()
@@ -12840,7 +12840,7 @@ _s15_err_ts = 0.0
 
 
 def _s15_tick_guarded(kis) -> None:
-    """수급4개 처리 중 예외가 나도 다른 전략/루프에 영향이 없게 잡고, 오류 알림이 반복되지 않게 30초 쉰다."""
+    """조합4개 처리 중 예외가 나도 다른 전략/루프에 영향이 없게 잡고, 오류 알림이 반복되지 않게 30초 쉰다."""
     global _s15_err_ts
     if time.time() - _s15_err_ts < 30:
         return
@@ -12848,16 +12848,16 @@ def _s15_tick_guarded(kis) -> None:
         _s15_tick(kis)
     except Exception as e:
         _s15_err_ts = time.time()
-        logger.error(f"[수급4개] 처리 실패(다른 전략에는 영향 없음): {e}")
-        notify_alert("error", f"수급4개 처리 실패: {e}")
+        logger.error(f"[조합4개] 처리 실패(다른 전략에는 영향 없음): {e}")
+        notify_alert("error", f"조합4개 처리 실패: {e}")
 
 
 _s15_tick_guarded.live_flag = "s15_enabled"
 
 
 # ---------------------------------------------------------------
-# ⭐ 2026-12-12 신규: (1) 수급4개 선택 옵션 ①+② 보조 함수  (2) A 모멘텀 전환 실매매 엔진(amom / 옵션 ① 의 A참조 레그 s15m 공용)
-#   (1) 옵션은 settings.s15_opts 로만 켠다(기본 꺼짐). 꺼져 있으면 수급4개 동작은 종전과 완전히 같다.
+# ⭐ 2026-12-12 신규: (1) 조합4개 선택 옵션 ①+② 보조 함수  (2) A 모멘텀 전환 실매매 엔진(amom / 옵션 ① 의 A참조 레그 s15m 공용)
+#   (1) 옵션은 settings.s15_opts 로만 켠다(기본 꺼짐). 꺼져 있으면 조합4개 동작은 종전과 완전히 같다.
 #   (2) A 엔진은 S15/A8 과 같은 뼈대: 1분 표본 이력 → 체크 시각마다 처리(amom_state.json, 재시작해도 중복 주문 없음) → _b8b_open/_b8b_close 로 주문.
 #       신호 계산은 strategy_amom.py(백테스트와 같은 함수). 체결은 체크 시각 직후 시장가, 마감 청산은 시스템 공통 15:25(백테스트는 15:30).
 # ---------------------------------------------------------------
@@ -12895,21 +12895,21 @@ def _s15_blend_decision(today_str: str) -> dict:
                 pnl = sum(float(x.get("pnl", 0) or 0) for x in legs)
                 on = pnl < 0
         except Exception as e:
-            logger.warning(f"[수급4개] 옵션① 전일 B 손익 조회 실패 - 오늘은 혼합하지 않음: {e}")
+            logger.warning(f"[조합4개] 옵션① 전일 B 손익 조회 실패 - 오늘은 혼합하지 않음: {e}")
     b = {"on": bool(on), "w": w, "opt": bool(opts.get("a_blend")), "prev": prev, "prev_pnl": pnl}
     st["blend"] = b
     _s15_save_state()
     if b["opt"]:
         if on:
-            logger.info(f"[수급4개] 옵션① 혼합일 - 전일({prev}) B 손익 {pnl:+,.0f} < 0 → 오늘 A2 {w:.0%} + B {1 - w:.0%}")
+            logger.info(f"[조합4개] 옵션① 혼합일 - 전일({prev}) B 손익 {pnl:+,.0f} < 0 → 오늘 A2 {w:.0%} + B {1 - w:.0%}")
             _fq = _safe_trade_qty_desc(1)
             try:
                 if int(_fq) * S15_LEG_WEIGHT * (1.0 - w) < 1:
-                    logger.warning(f"[수급4개] 옵션① 고정수량 {_fq}주가 작아 B 레그 수량이 줄지 않음(레그당 1주 하한) - A 몫만 추가됨. 고정수량 {int(round(1 / (S15_LEG_WEIGHT * (1.0 - w))))}주 이상에서 비율이 맞습니다")
+                    logger.warning(f"[조합4개] 옵션① 고정수량 {_fq}주가 작아 B 레그 수량이 줄지 않음(레그당 1주 하한) - A 몫만 추가됨. 고정수량 {int(round(1 / (S15_LEG_WEIGHT * (1.0 - w))))}주 이상에서 비율이 맞습니다")
             except Exception:
                 pass
         else:
-            logger.info(f"[수급4개] 옵션① 오늘은 혼합 안 함 - 전일({prev}) B 손익 {'기록 없음' if pnl is None else format(pnl, '+,.0f')}")
+            logger.info(f"[조합4개] 옵션① 오늘은 혼합 안 함 - 전일({prev}) B 손익 {'기록 없음' if pnl is None else format(pnl, '+,.0f')}")
     return b
 
 
@@ -13079,7 +13079,7 @@ def _am_tick(kis) -> None:
 
 
 def _s15m_tick(kis) -> None:
-    """수급4개 옵션 ① 의 A참조 레그(s15m). 당일 판정이 '혼합일'일 때만 A2 를 w 비중으로 매매한다(켜짐=실매매, 꺼짐=가상)."""
+    """조합4개 옵션 ① 의 A참조 레그(s15m). 당일 판정이 '혼합일'일 때만 A2 를 w 비중으로 매매한다(켜짐=실매매, 꺼짐=가상)."""
     if not (S15_AVAILABLE and AM_AVAILABLE):
         return
     now = datetime.now(KST)
@@ -13119,7 +13119,7 @@ def _make_am_guard(fn, label: str, flag: str):
 
 
 _am_tick_guarded = _make_am_guard(_am_tick, "A전략", "amom_enabled")
-_s15m_tick_guarded = _make_am_guard(_s15m_tick, "수급4개 옵션①", "s15_enabled")
+_s15m_tick_guarded = _make_am_guard(_s15m_tick, "조합4개 옵션①", "s15_enabled")
 _am_tick_guarded.__name__ = "_am_tick_guarded"
 _s15m_tick_guarded.__name__ = "_s15m_tick_guarded"
 
@@ -16404,7 +16404,7 @@ def _build_mode_desc() -> str:
                    STRATEGY_MODE_SIMILARITY: "유사도최고", STRATEGY_MODE_IDX_MOMENTUM: "지수반등",
                    STRATEGY_MODE_B8B: "B8b", STRATEGY_MODE_A10B: f"A10b(I={cfg.get('a10b_interval_min', A10B_INTERVAL_MIN)}분)",
                    STRATEGY_MODE_S4: "S4(60/30/0.50)", STRATEGY_MODE_S5U: "S5U",
-                   STRATEGY_MODE_S15: "수급4개(3′·7·8·A1)",
+                   STRATEGY_MODE_S15: "조합4개(3′·7·8·A1)",
                    STRATEGY_MODE_AMOM: "A모멘텀전환",
                    STRATEGY_MODE_A8: f"A8(I={cfg.get('a8_interval_min', A8_INTERVAL_MIN)} H10)",
                    STRATEGY_MODE_A7A: f"A7a(I={cfg.get('a7a_interval_min', A7A_INTERVAL_MIN)} 개인반전·H12)",

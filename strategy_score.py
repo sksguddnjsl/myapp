@@ -6,11 +6,12 @@
 비용 여유의 거래금액은 실제 매매 비중으로 센다.
 등급: A 75+ · B 65+ · C 50+ · D 50 미만 · 제외 = 총손익 0 이하
 """
+import re
 import engine
 
 # 봇 재현 키 -> 메인화면(engine) 이름. 같은 규칙을 두 코드로 계산한 것이다.
 _BOT = {"s15": "B", "s15a": "B-1", "s15b": "B-2", "s15c": "B-3", "s15d": "B-4", "amom": "A2", "amom_a1": "A1"}
-_NAME = {"개인지수": "pcf", "수급4개": "s15", "1개외기": "s15a", "2개반외기": "s15b", "3개반증감": "s15c", "수급4개 4지수1.0%": "s15d", "지수0.2%": "amom", "4지수1.0%": "amom_a1", "개반3": "pce", "종가외기30": "M:D", "수급손실50%": "M:1"}
+_NAME = {"개인지수": "pcf", "조합4개": "s15", "1.개외기/수급": "s15a", "2.개반외기/수급": "s15b", "3.개반/수급": "s15c", "조합4개 4.지수/1.0%": "s15d", "지수/0.2%": "amom", "4.지수/1.0%": "amom_a1", "개반/3구간": "pce", "외기.30분/종가": "M:D", "전일손실/50%": "M:1"}
 _LEG_WEIGHT = {"s15": 0.25}          # 4분할 전략의 거래 1건 = 투자금의 1/4
 
 
@@ -24,8 +25,8 @@ def canon(key):
 
 
 def name_key(name):
-    """랭킹 화면의 표시 이름 -> 키 ('메인 B' -> 'M:B', '2개반외기' -> 's15b', '... 외1' 은 떼고 판단)."""
-    name = name.split(" 외")[0]
+    """랭킹 화면의 표시 이름 -> 키 ('메인 B' -> 'M:B', '2.개반외기/수급' -> 's15b', '... 외1' 은 떼고 판단)."""
+    name = re.sub(r"( 외\d+)+$", "", name)      # "메인 외기/종가" 는 자르지 않는다
     return "M:" + engine.key_of(name[3:]) if name.startswith("메인 ") else _NAME.get(name, name)
 
 
@@ -34,7 +35,7 @@ def conflict(a, b):
     x, y = canon(a), canon(b)
     if x == y or engine._conflict(x, y):
         return True
-    a, b = ("s15d" if k == "amom_a1" else k for k in (a, b))      # A1 모멘텀은 수급4개 의 한 레그
+    a, b = ("s15d" if k == "amom_a1" else k for k in (a, b))      # A1 모멘텀은 조합4개 의 한 레그
     return a == b or engine._conflict(canon(a), canon(b))
 
 

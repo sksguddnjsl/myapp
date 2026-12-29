@@ -60,7 +60,7 @@ def text(key):
             return "종가 매수 전략: 하루 매수 제한의 영향 없음(실매매 미지원)"
         if name.startswith("최적"):
             return "구성 전략별 매수 제한을 적용한 손익의 평균"
-        return "하루 매수: %d회 (4분할 레그·지수0.2%% 혼합분 각각)" % MAX_ENTRIES
+        return "하루 매수: %d회 (4분할 레그·지수/0.2%% 혼합분 각각)" % MAX_ENTRIES
     if key.startswith("sw"):
         return "SW 계열: 매수 횟수 제한 미적용(합산 기록)"
     s = "하루 매수: %d회" % MAX_ENTRIES + (" (4분할 레그별)" if key == "s15" else "")

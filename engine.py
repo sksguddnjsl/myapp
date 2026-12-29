@@ -3,7 +3,7 @@
 엑셀 백테스트 엔진 (순수 파이썬, pandas/numpy 없음 -> 안드로이드 APK 빌드용)
 
 전략
-  B   = (1개외기 + 2개반외기 + 3개반증감 + A1) / 4              (기본, 항상 실행)
+  B   = (1.개외기/수급 + 2.개반외기/수급 + 3.개반/수급 + A1) / 4              (기본, 항상 실행)
   1   = (①) 전일 B 일손익 < 0 이면 당일 0.5*A2 + 0.5*B
   2   = (②) B에 추격금지 100bp 적용 (지수[t]/지수[0]-1 >= +1% 이고 신호가 KODEX200이면 신규매수 차단)
   1+2 = (①+②) 2 적용 B 위에 1을 적용
@@ -607,7 +607,7 @@ def sim_sub(day, name, fee=FEE, chase=False, first_eval=30, interval=30, last_ev
 
 
 def sim_B(day, fee=FEE, chase=False, sleeve=B_SLEEVE, delay=0, max_entries=None):
-    """B(수급4개) 하루: 원 손익과 거래 목록(원 단위)"""
+    """B(조합4개) 하루: 원 손익과 거래 목록(원 단위)"""
     total, tr = 0.0, []
     for name in b_legs().values():
         r, trades = sim_sub(day, name, fee, chase, delay=delay, max_entries=max_entries)
@@ -755,7 +755,7 @@ def _median(v):
 D_BY_BUY = True          # D 계열 손익을 적는 날짜: True = 매수일, False = 매도일(종전)
 
 
-D_BOTH_ONLY = True       # D(종가외기30): 두 신호가 모두 있고 방향이 같을 때만 매수. False = 종전
+D_BOTH_ONLY = True       # D(외기.30분/종가): 두 신호가 모두 있고 방향이 같을 때만 매수. False = 종전
 
 
 def sim_D(days, fee=FEE, conflict_skip=False, single_w=0.5, only=None, chase=False, both_only=False, chase_rules=None):
@@ -1171,9 +1171,9 @@ STRATS = ["B", "B-1", "B-2", "B-3", "B-4", "1", "2", "1+2", "A1", "A2", "D", "D2
 SLOTS = ("최적1", "최적2")          # 직접 고른 전략의 균등 평균 2벌
 
 # 화면 표시 이름(내부 키는 그대로). B-4 = A1 모멘텀이라 화면에서는 A1 하나만 고른다.
-LABELS = {"B": "수급4개", "B-1": "1개외기", "B-2": "2개반외기", "B-3": "3개반증감", "B-4": "4지수1.0%", "A1": "4지수1.0%", "A2": "지수0.2%",
-          "1": "수급손실50%", "2": "추격금지", "1+2": "금지+지수0.2%", "D": "종가외기30", "D2": "종가D2", "D2x1": "D2전액",
-          "규칙1": "종가외기", "규칙2": "종가30분", "pce": "개반3", "B+1+2+D2": "금지지수0.2%+D2"}
+LABELS = {"B": "조합4개", "B-1": "1.개외기/수급", "B-2": "2.개반외기/수급", "B-3": "3.개반/수급", "B-4": "4.지수/1.0%", "A1": "4.지수/1.0%", "A2": "지수/0.2%",
+          "1": "전일손실/50%", "2": "추격금지", "1+2": "금지+지수/0.2%", "D": "외기.30분/종가", "D2": "종가D2", "D2x1": "D2전액",
+          "규칙1": "외기/종가", "규칙2": "30분/종가", "pce": "개반/3구간", "B+1+2+D2": "금지지수/0.2%+D2"}
 EXTRA_NAMES = {}        # 랭킹에서 추가한 전략 {키: 표시 이름}
 
 
@@ -1183,7 +1183,7 @@ def label(key):
 
 def key_of(name):
     """표시 이름 -> 내부 키."""
-    return "A1" if name in ("A1", "4지수1.0%") else next((k for k, v in LABELS.items() if v == name), name)
+    return "A1" if name in ("A1", "4.지수/1.0%") else next((k for k, v in LABELS.items() if v == name), name)
 
 
 # 거래 1건이 쓰는 금액 / 투자금. B 계열은 25만원씩 4분할, D 는 규칙당 0.5배

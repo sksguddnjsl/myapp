@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-strategy15.py - 수급4개(1개외기·2개반외기·3개반증감·A1 균등 4분할) 신호 계산
+strategy15.py - 조합4개(1.개외기/수급·2.개반외기/수급·3.개반/수급·A1 균등 4분할) 신호 계산
 2026-12-25: 4번째 레그(s15d)를 전략14 -> A1 모멘텀(09:30 · 30분 · 1.0% · 지수필터 없음)으로 교체
 명세: 전략15_프롬프트_1530_개정14_단일본.md (2·3·11장)
 
@@ -20,10 +20,10 @@ COST = 0.0002        # 진입/청산 1회당 2bp (검증용 시뮬레이션)
 
 LEG_KEYS = ("s15a", "s15b", "s15c", "s15d")
 LEG_SPECS = {
-    "s15a": {"label": "1개외기", "min_hold": 90, "loss_bp": 0},
-    "s15b": {"label": "2개반외기", "min_hold": 90, "loss_bp": 0},
-    "s15c": {"label": "3개반증감", "min_hold": 60, "loss_bp": 200},
-    "s15d": {"label": "4지수1.0%", "min_hold": 0, "loss_bp": 0},
+    "s15a": {"label": "1.개외기/수급", "min_hold": 90, "loss_bp": 0},
+    "s15b": {"label": "2.개반외기/수급", "min_hold": 90, "loss_bp": 0},
+    "s15c": {"label": "3.개반/수급", "min_hold": 60, "loss_bp": 200},
+    "s15d": {"label": "4.지수/1.0%", "min_hold": 0, "loss_bp": 0},
 }
 
 _NAMES = {"p": "개인", "anti": "개인반대", "f": "외국인", "o": "기관"}
@@ -61,15 +61,15 @@ def leg_signal(leg: str, g: dict, t: int) -> dict:
     반환 {"tgt": +1(KODEX200) / -1(인버스) / 0(무포지션) / None(판단 불가), "why": 설명}. t 이하 데이터만 쓴다."""
     if t < 0 or any(len(g[k]) <= t for k in ("p", "f", "o", "x")):
         return {"tgt": None, "why": f"데이터 부족(t={t})"}
-    if leg == "s15a":                                     # 1개외기
+    if leg == "s15a":                                     # 1.개외기/수급
         best = _best_group(g, ("p", "f", "o"), t)
         v = _cum(g, best, t)
         return {"tgt": _sign(v), "why": f"수익그룹 {_NAMES[best]} 누적 {v:+,.0f}"}
-    if leg == "s15b":                                     # 2개반외기
+    if leg == "s15b":                                     # 2.개반외기/수급
         best = _best_group(g, ("anti", "f", "o"), t)
         d = _cum(g, best, t) - _cum(g, best, max(0, t - 30))
         return {"tgt": _sign(d), "why": f"수익그룹 {_NAMES[best]} 30분 증감 {d:+,.0f}"}
-    if leg == "s15c":                                     # 3개반증감
+    if leg == "s15c":                                     # 3.개반/수급
         d = _cum(g, "anti", t) - _cum(g, "anti", max(0, t - 30))
         return {"tgt": _sign(d), "why": f"개인반대 30분 증감 {d:+,.0f}"}
     if leg == "s15d":                                     # A1: 09:30 기준가 대비 30분 간격 모멘텀
@@ -198,8 +198,8 @@ def _grid(day: dict, asof_start: bool):
 
 def verify(path: str, upto: str = "2026-12-04") -> None:
     days = _load_days(path)
-    names = [LEG_SPECS[leg]["label"] for leg in LEG_KEYS] + ["수급4개"]
-    expect = {"1개외기": 4366, "2개반외기": 4886, "3개반증감": 3552}      # A1 교체 후 A1·수급4개 는 기준값 없음
+    names = [LEG_SPECS[leg]["label"] for leg in LEG_KEYS] + ["조합4개"]
+    expect = {"1.개외기/수급": 4366, "2.개반외기/수급": 4886, "3.개반/수급": 3552}      # A1 교체 후 A1·조합4개 는 기준값 없음
     for asof, title in ((False, "명세 방식(분 마지막 값)"), (True, "봇 방식(분 시작 값, 보수 기준)")):
         daily = []
         for d in sorted(days):
@@ -225,7 +225,7 @@ def verify(path: str, upto: str = "2026-12-04") -> None:
             exp = expect.get(name) if not asof else None
             win = sum(1 for a in vals if a > 0) / len(vals) * 100
             print(f"{name:8s} {sum(vals):+9,.0f} {win:6.1f}% {min(vals):+7,.0f} {mdd:+7,.0f} {(f'{exp:+,}' if exp else '-'):>9s}")
-    print("\n기대값은 48거래일(2026-09-28~12-04) 기준. 허용 오차: 3개반증감 ±4bp, 수급4개 ±2bp, 그 외 ±1bp.")
+    print("\n기대값은 48거래일(2026-09-28~12-04) 기준. 허용 오차: 3.개반/수급 ±4bp, 조합4개 ±2bp, 그 외 ±1bp.")
 
 
 if __name__ == "__main__":

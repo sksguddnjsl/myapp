@@ -104,7 +104,7 @@ m._s15_state = {"date": "x", "done": {}, "t0": 0, "legs": {}}
 ls = m._s15_leg(B)
 ls.update(order_t=30, order_dir=1)
 m._s15_sync_leg(m._load_strategy_ledger(), B)
-check("3개반증감 늦은 매수: 진입가·시각 복원", ls["entry_t"] == 30 and round(ls["entry_px"]) == 100)
+check("3.개반/수급 늦은 매수: 진입가·시각 복원", ls["entry_t"] == 30 and round(ls["entry_px"]) == 100)
 
 reset({A: 1})
 with open(m.STRATEGY_LEDGER_FILE, "w") as f:
@@ -175,12 +175,12 @@ ls.update(entry_t=30, dir=1, entry_px=100.0)
 for _ in range(3):
     m._s15_stop_retry_after = 0
     m._s15_loss_scan(kis)
-check("3개반증감 손절 미확정: 주문 1건 + 재진입 금지", sells == [1] and ls["halted"])
+check("3.개반/수급 손절 미확정: 주문 1건 + 재진입 금지", sells == [1] and ls["halted"])
 acct[KS] -= 1
 state["fill"] = True
 m._s15_stop_retry_after = 0
 m._s15_loss_scan(kis)
-check("3개반증감 손절 늦은 체결 정리", sells == [1] and qty(B) == 0 and qty(A) == 2)
+check("3.개반/수급 손절 늦은 체결 정리", sells == [1] and qty(B) == 0 and qty(A) == 2)
 
 check("2027 수능 순연", "2027-11-18" in m.SPECIAL_SCHEDULE_DAYS)
 print("\n실패 %d건" % len(fails))

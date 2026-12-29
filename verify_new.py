@@ -11,6 +11,7 @@ import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import engine
 
+engine.D_BOTH_ONLY = False    # D 기준값은 종전 매수 조건의 값
 engine.B4_A1 = False      # 아래 기준값은 B-4 = 전략14 구성으로 만든 값
 engine.D_BY_BUY = False    # 기준값은 D 계열 손익을 매도일에 적던 때의 값
 path = sys.argv[1] if len(sys.argv) > 1 else "통합_일별자료.xlsx"
@@ -123,7 +124,7 @@ for k, want in REG47.items():
     same(k, round(rn["summary"][k]["total"]), want, TOL)
 
 # (v48) 독립 구현 대조: 같은 1분 격자를 별도 코드에 넣어 일별 수익률이 같은지 본다.
-#   1개외기·2개반외기·3개반증감·14 -> strategy15.py, A1·A2 -> strategy_amom.py 의 신호 함수(실매매가 쓰는 것).
+#   1.개외기/수급·2.개반외기/수급·3.개반/수급·14 -> strategy15.py, A1·A2 -> strategy_amom.py 의 신호 함수(실매매가 쓰는 것).
 #   대조 범위 밖: 거래정지 체결, 공식 종가, 지연·슬리피지, D 계열, 전처리(build_day).
 import strategy15, strategy_amom
 
@@ -172,7 +173,7 @@ for d in engine.build_all(raw):
         if abs(a - amom_indep(day, p, engine.FEE)) > 1e-9:
             diff.setdefault(name, []).append(day["date"])
 print("\n##### 독립 구현 대조 (%d일) #####" % ndays)
-for name in ("1개외기", "2개반외기", "3개반증감", "A1", "A2"):
+for name in ("1.개외기/수급", "2.개반외기/수급", "3.개반/수급", "A1", "A2"):
     bad_days = diff.get(name, [])
     print("%-6s %s" % (name, "OK" if not bad_days else "불일치 %d일: %s" % (len(bad_days), ", ".join(bad_days[:5]))))
 c3 &= not diff

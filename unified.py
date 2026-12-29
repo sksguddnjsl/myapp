@@ -6,7 +6,7 @@ import engine, strategy_score, trading_bridge
 LOCK = threading.Lock()          # trading_bridge.run_all 은 봇 모듈 값을 바꾸므로 한 번에 하나만
 BOT = {"B": "s15", "B-1": "s15a", "B-2": "s15b", "B-3": "s15c", "B-4": "s15d", "A1": "amom_a1", "A2": "amom", "pce": "pce"}
 CHASE = ("2", "1+2")             # 추격금지를 켠 재현이 필요한 전략
-W = 0.5                          # 전일 수급4개 손실일의 지수0.2% 비중
+W = 0.5                          # 전일 조합4개 손실일의 지수/0.2% 비중
 
 
 def run_all(*a, **k):
@@ -34,7 +34,7 @@ def auto_chase(path, delay, slip, cache_dir=None, progress=None):
     def daily(run, key):
         return {d: r[key].get("pnl", 0.0) for d, r in run["recs"].items() if key in r}
 
-    keys = {k for r in runs[True]["recs"].values() for k in r} - {"s15"}      # 수급4개 는 하위 전략을 따른다
+    keys = {k for r in runs[True]["recs"].values() for k in r} - {"s15"}      # 조합4개 는 하위 전략을 따른다
     off = {k for k in keys if better_off(daily(runs[True], k), daily(runs[False], k), days)}
     try:                                    # 종가 매수 규칙은 봇 재현이 없어 engine 으로 비교
         raw = engine.load_cached(path, cache_dir=cache_dir, progress=say)
@@ -91,7 +91,7 @@ def build(path, want, delay, slip, chase, cache_dir=None, progress=None, off=(),
         return out
 
     def take_b(flag):
-        """수급4개. 하위 전략 중 추격금지를 해제한 것이 있으면 4개를 각각 설정대로 가져와 1/4 씩 합친다."""
+        """조합4개. 하위 전략 중 추격금지를 해제한 것이 있으면 4개를 각각 설정대로 가져와 1/4 씩 합친다."""
         legs = ("B-1", "B-2", "B-3", "B-4")
         if not (flag and set(legs) & set(off)):
             return take(flag, "s15")

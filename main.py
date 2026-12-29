@@ -76,7 +76,7 @@ OPTIONS = ["B", "B-1", "B-2", "B-3", "A1", "A2", "D", "규칙1", "규칙2", "1",
 BEST_POOL = ["B", "B-1", "B-2", "B-3", "1", "A1", "A2", "D", "pce"]      # 최적을 이룰 수 있는 전략
 POOL = [k for k in engine.AUTO_POOL if k in BEST_POOL]          # 자동 탐색 후보
 MAIN_ROWS = ("1", "D")          # 전체전략에 따로 넣는 메인 전략(나머지는 봇 항목과 같음)
-NIGHT = ("D2", "D2x1", "규칙1", "규칙2")          # 종가외기30(D)의 상세분석 옵션 값(목록에는 없음)
+NIGHT = ("D2", "D2x1", "규칙1", "규칙2")          # 외기.30분/종가(D)의 상세분석 옵션 값(목록에는 없음)
 DEFAULT_ON = ("B", "B-1", "B-2", "B-3", "A1", "A2", "D", "규칙1", "규칙2")      # 처음부터 켜 두는 전략
 SLOT_NAMES = ("최적",) + engine.SLOTS
 # 랭킹(전체전략) 키 -> 같은 규칙의 메인화면 칩
@@ -86,14 +86,14 @@ L = engine.label          # 화면 표시 이름
 STRAT_DESC = {
     "최적1": "'수동 구성'에서 최적1로 고른 전략들의 균등 평균(100만원 기준).",
     "최적2": "'수동 구성'에서 최적2로 고른 전략들의 균등 평균(100만원 기준).",
-    "B": "[수급4개 전체] 하위 전략 4개(1개외기·2개반외기·3개반증감·4지수1.0%)에 투자금을 4등분. 30분마다 수급을 보고 KODEX200·인버스·현금을 정하고 당일 청산.",
-    "B-1": "수급4개의 하위 전략 ① 1개외기. 개인·외국인·기관 중 가장 강한 그룹의 누적 순매수 방향을 30분마다 따라감. 최소 보유 90분. 투자금 전액(수급4개는 4개 평균).",
-    "B-2": "수급4개의 하위 전략 ② 2개반외기. 개인 반대·외국인·기관 중 가장 강한 그룹의 30분 변화 방향을 따라감. 최소 보유 90분. 투자금 전액.",
-    "B-3": "수급4개의 하위 전략 ③ 3개반증감. 개인 수급의 30분 변화 반대로 진입, 최소 보유 60분, 손실 -200bp에서 청산(당일 종료). 투자금 전액.",
-    "B-4": "수급4개의 하위 전략 ④ 4지수1.0%. 09:30 KODEX200 대비 하락하면 인버스, 1.0% 이상 오르면 KODEX200(30분 간격). 투자금 전액.",
-    "1": "수급4개에서 전일 손익이 손실이면 당일 절반은 지수0.2%로 운용.",
-    "2": "수급4개에서 지수가 당일 첫 값보다 1% 이상 올라 있으면 KODEX200 신규매수 안 함(추격금지).",
-    "1+2": "추격금지를 적용한 수급4개 위에 수급손실50%를 적용. 전일 손익이 손실이면 당일 절반은 지수0.2%로 운용.",
+    "B": "[조합4개 전체] 하위 전략 4개(1.개외기/수급·2.개반외기/수급·3.개반/수급·4.지수/1.0%)에 투자금을 4등분. 30분마다 수급을 보고 KODEX200·인버스·현금을 정하고 당일 청산.",
+    "B-1": "조합4개의 하위 전략 ① 1.개외기/수급. 개인·외국인·기관 중 가장 강한 그룹의 누적 순매수 방향을 30분마다 따라감. 최소 보유 90분. 투자금 전액(조합4개는 4개 평균).",
+    "B-2": "조합4개의 하위 전략 ② 2.개반외기/수급. 개인 반대·외국인·기관 중 가장 강한 그룹의 30분 변화 방향을 따라감. 최소 보유 90분. 투자금 전액.",
+    "B-3": "조합4개의 하위 전략 ③ 3.개반/수급. 개인 수급의 30분 변화 반대로 진입, 최소 보유 60분, 손실 -200bp에서 청산(당일 종료). 투자금 전액.",
+    "B-4": "조합4개의 하위 전략 ④ 4.지수/1.0%. 09:30 KODEX200 대비 하락하면 인버스, 1.0% 이상 오르면 KODEX200(30분 간격). 투자금 전액.",
+    "1": "조합4개에서 전일 손익이 손실이면 당일 절반은 지수/0.2%로 운용.",
+    "2": "조합4개에서 지수가 당일 첫 값보다 1% 이상 올라 있으면 KODEX200 신규매수 안 함(추격금지).",
+    "1+2": "추격금지를 적용한 조합4개 위에 전일손실/50%를 적용. 전일 손익이 손실이면 당일 절반은 지수/0.2%로 운용.",
     "A1": "KODEX200이 09:30 가격보다 1.0% 이상 오르면 매수, 내려가면 인버스, 그 사이면 유지. 30분마다 판단, 지수 필터 없음. 당일 청산. 학습 최적값이라 낙관적.",
     "A2": "KODEX200이 09:30 가격보다 0.2% 이상 오르면 매수, 그보다 내려가면 인버스, 그 사이면 유지. 3분마다 판단. 지수가 전일 종가 아래면 매수 대신 인버스. 당일 청산.",
     "D": "종가에 사서 다음 날 시가에 매도. 외국인+기관의 1시간 수급은 따라가고 지수의 30분 움직임은 반대로. 두 신호가 모두 강하고 방향이 같을 때만 투자금 전액 매수.",
@@ -785,7 +785,7 @@ HIDDEN_KEYS = frozenset(("sw1x", "sw2x", "sw3x", "sw4x", "cb3", "a8n", "swpre"))
 
 
 def combo_ok(names, daily):
-    """구성 중복(수급4개+레그)과 배수·동일 신호(swkix·swkixx 등)를 한 조합에 넣지 않는다."""
+    """구성 중복(조합4개+레그)과 배수·동일 신호(swkix·swkixx 등)를 한 조합에 넣지 않는다."""
     if any(strategy_score.conflict(a, b) for i, a in enumerate(names) for b in names[i + 1:]):
         return False                    # 같은 전략(메인/봇), B 변형·구성 요소, D 계열
     shape = [tuple(round(x / (max(map(abs, daily[n])) or 1), 3) for x in daily[n]) for n in names]
@@ -910,7 +910,7 @@ CHASE_COMBINED = {"s15", "M:1", "M:2", "M:1+2", "M:D", "M:D2", "M:D2x1"}     # 2
 
 
 def remix_s15(res):
-    """전체전략의 수급4개 기록을 하위 4개 기록의 합(1/4씩)으로 다시 만든다."""
+    """전체전략의 조합4개 기록을 하위 4개 기록의 합(1/4씩)으로 다시 만든다."""
     recs = res["recs"]
     for d, r in recs.items():
         legs = [r.get(k) for k in ("s15a", "s15b", "s15c", "s15d")]
@@ -1101,7 +1101,7 @@ def write_xlsx(path, groups):
     from openpyxl.cell import WriteOnlyCell
     wb = openpyxl.Workbook(write_only=True)
     for name, rows in ((head + n, r) for head, parts in groups for n, r in report_sheets(parts).items()):
-        ws = wb.create_sheet(name[:31])
+        ws = wb.create_sheet(name.replace("/", "·")[:31])      # 시트 이름에는 / 를 쓸 수 없다
         ws.column_dimensions["A"].width = 18
         for letter in "BCDEFGHIJ":
             ws.column_dimensions[letter].width = 13
@@ -1574,7 +1574,7 @@ class BacktestApp(App):
                         for d, recs in res["recs"].items():
                             recs.update({k: v for k, v in free["recs"].get(d, {}).items() if k in off_keys})
                         if off_keys & {"s15a", "s15b", "s15c", "s15d"}:
-                            remix_s15(res)          # 수급4개는 하위 4개의 설정을 따른다
+                            remix_s15(res)          # 조합4개는 하위 4개의 설정을 따른다
                         for part in ("rows", "night_rows"):
                             new = {r["key"]: r for r in free.get(part, []) if r["key"] in off_keys}
                             if part in res:
@@ -2125,7 +2125,7 @@ class BacktestApp(App):
         return os.path.join(self.user_data_dir, "night_opt.json")
 
     def _saved_night(self):
-        """저장한 종가외기30 옵션 (rule, skip, full). 없거나 잘못된 값이면 기본값."""
+        """저장한 외기.30분/종가 옵션 (rule, skip, full). 없거나 잘못된 값이면 기본값."""
         try:
             with open(self._night_file(), encoding="utf-8") as f:
                 rule, skip, full = json.load(f)
@@ -2140,13 +2140,13 @@ class BacktestApp(App):
         try:
             with open(self._night_file(), "w", encoding="utf-8") as f:
                 json.dump(opt, f)
-            self._notice("설정을 저장했습니다. 종가외기30 상세분석을 열면 적용됩니다.")
+            self._notice("설정을 저장했습니다. 외기.30분/종가 상세분석을 열면 적용됩니다.")
         except Exception as e:
             traceback.print_exc()
             self._notice("설정 저장 실패: %s" % e)
 
     def _fill_night(self, name, rule=0, skip=False, full=False):
-        """종가외기30 상세분석. rule 0=둘 다, 1=외기만, 2=30분만. skip=단독 신호도 매수, full=단독 신호 전액."""
+        """외기.30분/종가 상세분석. rule 0=둘 다, 1=외기만, 2=30분만. skip=단독 신호도 매수, full=단독 신호 전액."""
         import trading_bridge
         key = "M:" + (("D", "규칙1", "규칙2")[rule] if rule else "D2x1" if full else "D2" if skip else "D")
         card = _column(spacing=6, padding=dp(14))
@@ -2952,9 +2952,11 @@ class BacktestApp(App):
             for old, new in (("손실지수0.2%", "수급손실50%"), ("메인 수급손실50%", "수급손실50%"), ("전략15(4분할)", "수급4개"), ("전략15", "수급4개"), ("전략3′", "1개외기"), ("전략7", "2개반외기"), ("전략8", "3개반증감"),
                              ("수급4개 A1", "수급4개 4지수1.0%"), ("A1 모멘텀", "4지수1.0%"), ("A2 모멘텀", "지수0.2%")):
                 x["name"] = x["name"].replace(old, new)      # added.json 에 남은 옛 이름
-            x["name"] = re.sub(r"개반(?!외기|3|증감)", "3개반증감", x["name"])
-            x["name"] = re.sub(r"(?<!\d)(개외기|개반외기|개반증감|지수1\.0%)",
+            x["name"] = re.sub(r"개반(?!외기|3|증감|/)", "3개반증감", x["name"])
+            x["name"] = re.sub(r"(?<![\d.])(개외기|개반외기|개반증감|지수1\.0%)",
                                lambda m: {"개외기": "1", "개반외기": "2", "개반증감": "3"}.get(m[0], "4") + m[0], x["name"])      # 번호 없는 옛 이름
+            for old, new in (("4지수1.0%", "4.지수/1.0%"), ("1개외기", "1.개외기/수급"), ("2개반외기", "2.개반외기/수급"), ("3개반증감", "3.개반/수급"), ("수급4개", "조합4개"), ("종가외기30", "외기.30분/종가"), ("종가외기", "외기/종가"), ("종가30분", "30분/종가"), ("개반3", "개반/3구간"), ("수급손실50%", "전일손실/50%"), ("지수0.2%", "지수/0.2%")):
+                x["name"] = x["name"].replace(old, new)
             if x["name"].lstrip("★") == "pcf":
                 x["name"] = x["name"].replace("pcf", "개인지수")
             engine.EXTRA_NAMES[key] = x["name"]
@@ -3282,7 +3284,7 @@ class BacktestApp(App):
         box.add_widget(legend)
         self.top.add_widget(hero)
         self.top.add_widget(box)
-        SUB = {"B": "4전략 합산", "B-1": "1개외기 수급 추종", "B-2": "2개반외기 수급 30분 변화", "B-3": "3개반증감 개인 반대·손절", "B-4": "4지수1.0%", "1": "수급4개 + 지수0.2% 전환", "2": "추격금지", "1+2": "추격금지 + 지수0.2% 전환", "A1": "09:30·30분·1.0%", "A2": "09:30·3분·0.2%",
+        SUB = {"B": "4전략 합산", "B-1": "1.개외기/수급 수급 추종", "B-2": "2.개반외기/수급 수급 30분 변화", "B-3": "3.개반/수급 개인 반대·손절", "B-4": "4.지수/1.0%", "1": "조합4개 + 지수/0.2% 전환", "2": "추격금지", "1+2": "추격금지 + 지수/0.2% 전환", "A1": "09:30·30분·1.0%", "A2": "09:30·3분·0.2%",
                "D": "종가→익일 시가", "D2": "단독신호 절반 매수", "D2x1": "종가D2 단독신호 1배", "규칙1": "종가D 외기 단독", "규칙2": "종가D 30분 단독", "pce": "개인수급 반대 3창", "최적": " & ".join(map(L, best)) or "균등 평균"}
         SUB.update({n: " & ".join(map(L, v)) for n, v in res.get("slots", {}).items()})
         self.top.add_widget(_text("전략 수익 순위", 15, C_GOLD, h=26, bold=True))

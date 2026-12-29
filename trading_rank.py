@@ -204,7 +204,7 @@ def _thirds(v, ups, side):
     return "%d/%d%s" % (good, seen, "★" if good == 3 else "")
 
 def _merge_twins(series):
-    """일손익 차이가 1% 이내인 전략(수급4개 A1 / A1 모멘텀 등)은 순위에 한 번만 올린다."""
+    """일손익 차이가 1% 이내인 전략(조합4개 A1 / A1 모멘텀 등)은 순위에 한 번만 올린다."""
     kept = []          # [대표 이름, 일손익, 합친 수]
     for n, v in series.items():
         for g in kept:

@@ -555,7 +555,7 @@ def make(path, a, data, px, amount, cond, k, extra=None):
     pick = lambda *want, fallback=None: next((m for m in want if m in S), fallback)
     A = pick("M:2", fallback=max(day_keys, key=lambda m: ratio(S[m])))
     D = pick("M:D2", fallback=max(night_keys, key=lambda m: ratio(S[m])))
-    # A1 은 A 와 달라야 한다. A 가 A1 자신이면 A1 이 들어 있는 전략(수급4개 계열)도 뺀다.
+    # A1 은 A 와 달라야 한다. A 가 A1 자신이면 A1 이 들어 있는 전략(조합4개 계열)도 뺀다.
     a1_keys = ("amom_a1", "M:A1")
     others = sorted((m for m in day_keys if m != A and not (A in a1_keys and strategy_score.conflict(A, m))), key=lambda m: -ratio(S[m]))
     A1 = next((m for m in a1_keys if m in others),
@@ -833,10 +833,10 @@ def make(path, a, data, px, amount, cond, k, extra=None):
         s7 = c7["v"]
         doc.li("③·⑦", "상위 3일 비중은 ③ %.0f%%, ⑦ %.0f%%입니다. ③은 그 3일을 빼도 %s만원입니다. %s 비중은 ⅓을 넘기지 않는 편이 안전합니다." % (
             t3 / sum(s3) * 100, sum(sorted(s7, reverse=True)[:3]) / sum(s7) * 100 if sum(s7) else 0, man(sum(s3) - t3), nm(D)))
-    # 4분할 전략(수급4개 계열)은 4번째 레그가 A1 이므로 amom_a1 과 함께 담으면 A1 이 겹친다.
+    # 4분할 전략(조합4개 계열)은 4번째 레그가 A1 이므로 amom_a1 과 함께 담으면 A1 이 겹친다.
     if A in ("s15", "M:B", "M:2", "M:1", "M:1+2") and A1 == "amom_a1":
-        when = " (지수0.2%% 전환이 없는 날 기준)" if A in ("M:1", "M:1+2") else ""
-        doc.li("③·⑦의 %s 중복" % nm(A1), "%s 안에 %s 규칙이 ¼ 들어 있습니다. 합치면 실질 비중%s은 ③에서 %s %.1f%%, 1개외기·2개반외기·3개반증감 각 %.1f%%, %s %.1f%%이고, ⑦에서 %s %.1f%%, 나머지 세 레그 각 %.1f%%입니다. %s 학습 최적값(낙관적)이어서, 낮게 보려면 ②를 택하십시오." % (
+        when = " (지수/0.2%% 전환이 없는 날 기준)" if A in ("M:1", "M:1+2") else ""
+        doc.li("③·⑦의 %s 중복" % nm(A1), "%s 안에 %s 규칙이 ¼ 들어 있습니다. 합치면 실질 비중%s은 ③에서 %s %.1f%%, 1.개외기/수급·2.개반외기/수급·3.개반/수급 각 %.1f%%, %s %.1f%%이고, ⑦에서 %s %.1f%%, 나머지 세 레그 각 %.1f%%입니다. %s 학습 최적값(낙관적)이어서, 낮게 보려면 ②를 택하십시오." % (
             nm(A), nm(A1), when, nm(A1), 100 / 3.0 + 100 / 12.0, 100 / 12.0, nm(D), 100 / 3.0, nm(A1), 62.5, 12.5, josa(nm(A1), "은는")))
 
     doc.h("7. 교체·과최적화 검증")
@@ -897,7 +897,7 @@ def make(path, a, data, px, amount, cond, k, extra=None):
             if sum(kept) >= sum(full) and mdd(kept) > mdd(full):
                 better.append("%s %s원" % (nm(m), format(int(limit * amount / 1e6), ",")))
     if tried:
-        doc.li("손실한도", "1개외기·2개반외기·3개반증감·4지수1.0%%에 일 실현손실 한도(5천~1.5만원, 100만원 기준)를 적용한 %d가지 중 손익을 지키면서 낙폭을 줄인 것은 %d가지입니다%s. %s" % (
+        doc.li("손실한도", "1.개외기/수급·2.개반외기/수급·3.개반/수급·4.지수/1.0%%에 일 실현손실 한도(5천~1.5만원, 100만원 기준)를 적용한 %d가지 중 손익을 지키면서 낙폭을 줄인 것은 %d가지입니다%s. %s" % (
             tried, len(better), " (%s)" % ", ".join(better[:4]) if better else "", "일관된 개선이 없어 도입을 보류합니다." if len(better) < tried / 2 else "전진검증에서 함께 관찰합니다."))
     doc.h("9. 전진검증 계획")
     fwd = min(40, n)

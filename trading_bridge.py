@@ -234,7 +234,7 @@ BASIC = {"personal": "개인", "personal_rev": "개인반전", "foreign": "외�
          "consensus": "다수결", "pair": "2개 조합", "similarity": "유사도 최고", "idx_momentum": "지수 모멘텀", "s5u": "S5U"}
 
 def _s15_hist(m, leg, bd, halts, points, tss):
-    """수급4개 레그 1개의 하루 방향 변경 목록(strategy15.py 규칙, 최소보유·손절 포함)."""
+    """조합4개 레그 1개의 하루 방향 변경 목록(strategy15.py 규칙, 최소보유·손절 포함)."""
     S, spec = m.S15, m.S15.LEG_SPECS[leg]
     pos, entry_t, entry_px, realized, hist = 0, None, None, 0.0, []
     fill_sec = 0
@@ -316,12 +316,12 @@ def _file_strategies(m, raw_points, points, tss, halts, prev_idx, prev_s15):
             am = trades(_amom_hist(m, bd, halts, prev_idx))
             out["amom"] = m._rb_rec(am)
             out["amom_a1"] = m._rb_rec(trades(_amom_hist(m, bd, halts, prev_idx, m.AM.A1_PARAMS)))
-            on = prev_s15 is not None and prev_s15 < 0       # 전일 수급4개 손실일에만 A2 혼합
+            on = prev_s15 is not None and prev_s15 < 0       # 전일 조합4개 손실일에만 A2 혼합
             out["s15m"] = m._rb_rec(m._rb_scale(am, m.S15_OPTS_DEFAULT["a_blend_w"]) if on else [])
     return out
 
-FILE_NAMES = {"pcf": "개인지수", "s15": "수급4개", "s15a": "1개외기", "s15b": "2개반외기", "s15c": "3개반증감", "s15d": "수급4개 4지수1.0%",
-              "s15m": "s15m(혼합 가정)", "amom": "지수0.2%", "amom_a1": "4지수1.0%", "pce": "개반3"}
+FILE_NAMES = {"pcf": "개인지수", "s15": "조합4개", "s15a": "1.개외기/수급", "s15b": "2.개반외기/수급", "s15c": "3.개반/수급", "s15d": "조합4개 4.지수/1.0%",
+              "s15m": "s15m(혼합 가정)", "amom": "지수/0.2%", "amom_a1": "4.지수/1.0%", "pce": "개반/3구간"}
 
 def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
     """delay=신호 후 체결까지 분, slip=진입·청산 1회당 불리한 호가 수(봇의 3초·1.2/0.5틱 대신).
