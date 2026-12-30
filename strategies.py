@@ -192,6 +192,7 @@ FILTER_VARIANTS = {                      # 키: (표시 이름, 적용 필터)
     "f_flow": ("3.개인·지수 동행", ("flow",)),
     "f_vote": ("4.다수결 65%", ("vote",)),
     "f_all": ("1~4 모두", ("ch", "dir", "flow", "vote")),
+    "f_bb": ("5.볼린저 방향", ("bb",)),
 }
 FILTER_KEYS = tuple(leg + "_" + v for leg in LEG_KEYS for v in FILTER_VARIANTS)     # 재현 기록 키
 
@@ -220,13 +221,15 @@ def channel_states(secs: list, prices: list):
 
 
 def filtered_target(tgt, pos: int, ch: int, bb: int, flt):
-    """레그 목표에 필터 1·2·4 적용(3번은 호출 쪽). 0 = 보유 안 함(청산은 최소보유 이후)."""
+    """레그 목표에 필터 1·2·4·5 적용(3번은 호출 쪽). 0 = 보유 안 함(청산은 최소보유 이후)."""
     if tgt is None:
         return None
     if "dir" in flt and tgt != ch:                       # 2. 방향 다름·돌파 없음
         return 0
     if tgt and tgt != pos:
         if "ch" in flt and ch and tgt != ch:             # 1. 채널 반대 방향 신규 진입 금지
+            return 0
+        if "bb" in flt and bb and tgt != bb:             # 5. 볼린저 반대 방향 신규 진입 금지
             return 0
         if "vote" in flt and [tgt, ch, bb].count(tgt) / 3 < VOTE_MIN:    # 4. 채널·볼린저·30분 중 2표
             return 0

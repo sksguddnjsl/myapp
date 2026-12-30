@@ -689,6 +689,7 @@ FILTER_CONS_IDX = True       # 필터2: 3개 이상 합의가 새로 생길 때 
 FILTER_CH = False            # 채널 방향 (아래 셋은 실매매 봇 재현에 적용, 기본 OFF)
 FILTER_DIR = False           # 방향 일치
 FILTER_VOTE = False          # 다수결 65%
+FILTER_BB = False            # 볼린저 방향 (20봉 2σ 돌파 반대 방향 신규 진입 금지)
 FILTER_WIN = 30              # 분
 
 

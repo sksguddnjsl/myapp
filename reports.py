@@ -1789,7 +1789,8 @@ def _detail_fill(ws, title, text, cell):
 
 # 필터 ON/OFF 비교: (열 이름, 켜는 필터)
 FILTER_CASES = (("모두 OFF", ()), ("1.채널", ("CH",)), ("2.방향일치", ("DIR",)), ("3.동행", ("FLOW_SAME",)),
-                ("4.다수결", ("VOTE",)), ("1~4 모두", ("CH", "DIR", "FLOW_SAME", "VOTE")))
+                ("4.다수결", ("VOTE",)), ("1~4 모두", ("CH", "DIR", "FLOW_SAME", "VOTE")),
+                ("5.볼린저", ("BB",)))
 
 
 def filter_sheets(runs, amount, start=None, end=None):

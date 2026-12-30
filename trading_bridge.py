@@ -208,12 +208,13 @@ _day = [None]            # 지금 재현 중인 날짜
 _chase = [False]         # 추격금지: 지수가 당일 첫 값 +1% 이상이면 KODEX200 신규매수 안 함
 CHASE_BP = 100.0
 
-_flt = [()]              # 화면에서 켠 필터 ("ch", "dir", "vote")
+_flt = [()]              # 화면에서 켠 필터 ("ch", "dir", "vote", "bb")
 _own = [False]           # 조합4개 레그는 _s15_hist 안에서 직접 적용(공통 적용 건너뜀)
 _states = {}
 
 def _screen_filters():
-    return tuple(n for n, on in (("ch", engine.FILTER_CH), ("dir", engine.FILTER_DIR), ("vote", engine.FILTER_VOTE)) if on)
+    return tuple(n for n, on in (("ch", engine.FILTER_CH), ("dir", engine.FILTER_DIR), ("vote", engine.FILTER_VOTE),
+                               ("bb", engine.FILTER_BB)) if on)
 
 def _channel_at(m, points, sec):
     """sec 까지 마감된 3분봉의 (채널 방향, 볼린저 방향)."""

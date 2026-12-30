@@ -464,6 +464,43 @@ def _round(widget, rgba, radius):
     return col
 
 
+VERDICT_COL = {"권장": C_RUN, "보류": C_AMBER, "금지": C_UP}
+
+
+def option_verdict(rows, name, value, default):
+    """(판정, 값). 권장 = 채택 기준 통과, 금지 = 세 구간 합계가 미적용보다 감소, 그 밖은 보류.
+    기본값이면 선택 가능한 값 전체를 보고, 아니면 지금 고른 값만 본다."""
+    def one(r):
+        if r["ok"]:
+            return "권장"
+        short = "거래" in r["note"] or "판정 불가" in r["note"]
+        return "금지" if not short and sum(r["on"]) < sum(r["off"]) - 1e-6 else "보류"
+
+    found = [r for r in rows if r["name"] == name and (value == default or r["value"] == value)]
+    if not found:
+        return None, None
+    good = [r for r in found if r["ok"]]
+    if good:
+        best = max(good, key=lambda r: sum(r["on"]) - sum(r["off"]))
+        return "권장", best["value"]
+    return ("금지" if all(one(r) == "금지" for r in found) else "보류"), None
+
+
+def mark_verdict(w, verdict):
+    """버튼 테두리와 글자를 판정 색으로. 바탕색(적용 여부)은 그대로 둔다."""
+    col = VERDICT_COL[verdict]
+    w.color = col
+
+    def edge(*_):
+        w.canvas.after.clear()
+        with w.canvas.after:
+            Color(*col)
+            Line(rounded_rectangle=(w.x, w.y, w.width, w.height, dp(10)), width=dp(1.4))
+
+    w.bind(pos=edge, size=edge)
+    edge()
+
+
 class RButton(Button):
     def __init__(self, bg, radius=12, **kw):
         kw.setdefault("color", (1, 1, 1, 1))
@@ -1132,7 +1169,8 @@ def trade_report(res, data, amount):
     names = {r["key"]: r["name"] for r in data["rows"]}
     on = [label for label, flag in (("채널 방향", engine.FILTER_CH), ("방향 일치", engine.FILTER_DIR),
                                     ("개인·지수 동행", engine.FILTER_FLOW_SAME), ("합의 시 지수 역행", engine.FILTER_CONS_IDX),
-                                    ("다수결 65%", engine.FILTER_VOTE)) if flag]
+                                    ("다수결 65%", engine.FILTER_VOTE),
+                                    ("볼린저 방향", engine.FILTER_BB)) if flag]
     out = ["=== 전체전략 백테스트 ===", "추격금지 " + ("적용" if res.get("chase") else "미적용"),
            "진입 필터 " + (", ".join(on) or "없음"),
            "전체전략 %s ~ %s (%d일) · 전략당 %s원 · 지연 %d분 · 슬리피지 %d틱" % (
@@ -2038,7 +2076,7 @@ class BacktestApp(App):
         self.sm.current = "tdetail"
 
     def _load_filters(self):
-        """진입 필터(백테스트). 저장값이 없으면 기존 2개는 ON, 새 3개는 OFF."""
+        """진입 필터(백테스트). 저장값이 없으면 기존 2개는 ON, 나머지 4개는 OFF."""
         try:
             with open(os.path.join(self.user_data_dir, "filters.json"), encoding="utf-8") as f:
                 flags = [bool(x) for x in json.load(f)]
@@ -2046,15 +2084,15 @@ class BacktestApp(App):
         except Exception:
             flags, flow, cons = [], True, True
         engine.FILTER_FLOW_SAME, engine.FILTER_CONS_IDX = bool(flow), bool(cons)
-        engine.FILTER_CH, engine.FILTER_DIR, engine.FILTER_VOTE = (flags[2:] + [False] * 3)[:3]
+        engine.FILTER_CH, engine.FILTER_DIR, engine.FILTER_VOTE, engine.FILTER_BB = (flags[2:] + [False] * 4)[:4]
 
     def _filter_buttons(self, card):
         card.add_widget(_wrap("진입 필터 · 전체 전략 공통 (누르면 ON/OFF)", 11, C_MUTED))
         for i, (label, on) in enumerate((("개인·지수 동행 차단", engine.FILTER_FLOW_SAME),
                                          ("합의 시 지수 역행 차단", engine.FILTER_CONS_IDX),
                                          ("채널 방향", engine.FILTER_CH), ("방향 일치", engine.FILTER_DIR),
-                                         ("다수결 65%", engine.FILTER_VOTE))):
-            if i in (0, 2):
+                                         ("다수결 65%", engine.FILTER_VOTE), ("볼린저 방향", engine.FILTER_BB))):
+            if i in (0, 2, 4):
                 row = BoxLayout(size_hint_y=None, height=dp(52), spacing=dp(6))
                 card.add_widget(row)
             b = _btn("%s\n%s" % (label, "적용" if on else "해제"), C_BLUE if on else C_BTN,
@@ -2069,7 +2107,7 @@ class BacktestApp(App):
         if self.run_btn.disabled or self.trade_run.disabled:
             self._notice("계산이 끝난 뒤 바꿔 주세요.")
             return
-        names = ("FILTER_FLOW_SAME", "FILTER_CONS_IDX", "FILTER_CH", "FILTER_DIR", "FILTER_VOTE")
+        names = ("FILTER_FLOW_SAME", "FILTER_CONS_IDX", "FILTER_CH", "FILTER_DIR", "FILTER_VOTE", "FILTER_BB")
         flags = [getattr(engine, n) for n in names]
         flags[i] = not flags[i]
         setattr(engine, names[i], flags[i])
@@ -2238,6 +2276,8 @@ class BacktestApp(App):
             "채택" if opt == judged["opt"] else "최적값" if opt == best["opt"] else "수동")
         grid = new_grid("매매옵션 · %s (누르면 값 변경)" % kind, 4)
         short = ("상품", "진입 시작", "진입 마감", "최대 거래", "손실 중단", "연속 손실", "재진입금지")
+        card.add_widget(_wrap("[color=%s]권장[/color] · [color=%s]보류[/color] · [color=%s]금지[/color] (전체 자료 기간 판정, 바탕색 = 적용 상태)"
+                              % tuple(_hex(VERDICT_COL[x]) for x in ("권장", "보류", "금지")), 10, C_MUTED, markup=True))
         for i, label in enumerate(short):
             v = opt[i]
             shown = "기본" if v is None else ("%.1f%%" % v if i == 4 else "%s회" % v if i in (3, 5) else "%s분" % v if i == 6 else v)
@@ -2245,6 +2285,11 @@ class BacktestApp(App):
             choices = trading_opt.CHOICES[i]
             nxt = opt[:i] + (choices[(choices.index(v) + 1) % len(choices) if v in choices else 0],) + opt[i + 1:]
             w.bind(on_release=lambda _w, o=nxt: self._fill_trade(key, name, best, False, o, chase))
+            # 진입 시작·재진입금지는 판정 대상이 아니라(봇 재현 불가) 항상 보류
+            verdict, pick_v = option_verdict(judged["rows"], trading_opt.GRID[i][0], v, trading_opt.DEFAULT[i])
+            verdict = verdict or "보류"
+            w.text += "\n" + verdict + (" %s" % pick_v if pick_v is not None and v == trading_opt.DEFAULT[i] else "")
+            mark_verdict(w, verdict)
             grid.add_widget(w)
         ck = self._chase_key(key)
         rule = key in ("M:2", "M:1+2")          # 추격금지가 전략 규칙
@@ -2255,6 +2300,10 @@ class BacktestApp(App):
         w = button("추격금지\n%s" % ("전략 규칙" if rule else "하위 설정" if combined else "%s %s" % (mode, "적용" if on else "해제")),
                    rule or (not combined and on), not combined)
         w.disabled = combined
+        if not fixed:          # 자동 판정: 영향이 있는데 세 구간 모두 개선되지 않으면 해제(보류)
+            verdict = "보류" if ck in self.chase_auto else "권장"
+            w.text += "\n" + verdict
+            mark_verdict(w, verdict)
         if not fixed:
             w.bind(on_release=lambda *_: self._toggle_chase(key, name, best, opt))
         grid.add_widget(w)
@@ -2366,8 +2415,8 @@ class BacktestApp(App):
         """매매옵션 ON · 지연 1분 · 1틱일 때 봇 채택 파일 갱신. 반환: 안내문."""
         if not (self.opt_chip.active and self.chase and delay == 1 and slip == 1 and True in runs and False in runs):
             return "봇 파일 유지 (매매옵션·추격금지 ON, 지연 1분·1틱일 때만 갱신)"
-        if engine.FILTER_CH or engine.FILTER_DIR or engine.FILTER_VOTE:     # 봇에 없는 필터로 판정한 값은 넘기지 않는다
-            return "봇 파일 유지 (채널·방향 일치·다수결 필터가 켜져 있으면 갱신 안 함)"
+        if engine.FILTER_CH or engine.FILTER_DIR or engine.FILTER_VOTE or engine.FILTER_BB:     # 봇에 없는 필터로 판정한 값은 넘기지 않는다
+            return "봇 파일 유지 (채널·방향 일치·다수결·볼린저 필터가 켜져 있으면 갱신 안 함)"
         android = platform == "android"       # 휴대폰 기록은 봇이 읽지 않는다(고정값·자료 길이 확인용)
         try:
             ok, msg, data = unified.export_adopted(
@@ -3797,7 +3846,8 @@ class BacktestApp(App):
             info.append("랭킹에서 추가한 전략은 저장 당시 값이라 ON/OFF 가 같습니다")
         info.append("진입 필터(다른 시트에 적용)\t" + (", ".join(label for label, on in (
             ("채널 방향", engine.FILTER_CH), ("방향 일치", engine.FILTER_DIR), ("개인·지수 동행", engine.FILTER_FLOW_SAME),
-            ("합의 시 지수 역행", engine.FILTER_CONS_IDX), ("다수결 65%", engine.FILTER_VOTE)) if on) or "없음"))
+            ("합의 시 지수 역행", engine.FILTER_CONS_IDX), ("다수결 65%", engine.FILTER_VOTE),
+            ("볼린저 방향", engine.FILTER_BB)) if on) or "없음"))
         info.append("필터_ 시트\t필터별 ON/OFF 비교 · 추격금지 %s 일괄 · 매매옵션 미적용 · 합의 지수 역행 필터는 화면 설정" % ("ON" if cfg["chase"] else "OFF"))
         import analysis as option_gate
         info.append("추격금지 해제 전략\t%s" % (", ".join(sorted(cfg["chase_off"])) or "없음"))
@@ -3812,7 +3862,7 @@ class BacktestApp(App):
         """필터 조합별로 전체전략을 재현해 비교 시트를 만든다. 필터 설정은 끝나면 되돌린다."""
         import analysis as unified
         import reports
-        names = ("CH", "DIR", "FLOW_SAME", "VOTE")
+        names = ("CH", "DIR", "FLOW_SAME", "VOTE", "BB")
         keep = [getattr(engine, "FILTER_" + n) for n in names]
         runs = {}
         try:
