@@ -686,6 +686,9 @@ def sim_A(day, t0_min=570, interval=3, kpct=0.2, filt=True, fee=FEE, cap_won=CAP
 
 FILTER_FLOW_SAME = True      # 필터1: 최근 30분 개인 수급과 지수가 같은 방향이면 신규 진입 건너뜀
 FILTER_CONS_IDX = True       # 필터2: 3개 이상 합의가 새로 생길 때 최근 30분 지수가 반대면 진입 금지
+FILTER_CH = False            # 채널 방향 (아래 셋은 실매매 봇 재현에 적용, 기본 OFF)
+FILTER_DIR = False           # 방향 일치
+FILTER_VOTE = False          # 다수결 65%
 FILTER_WIN = 30              # 분
 
 

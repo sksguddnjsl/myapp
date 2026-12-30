@@ -11233,9 +11233,43 @@ def _adopted_opts() -> dict:
         return json.load(f)
 
 
+_unverified_warned: set = set()
+
+
+def _adopted_unverified(key: str) -> Optional[str]:
+    """판정(재현)과 다른 설정이면 그 이유. 재현은 거울매매 없음 · 방향 follow · 기본 2개 조합 · A2 파라미터를 전제한다."""
+    if _mirror_on(key):
+        return "거울매매"
+    cfg = get_strategy_settings()
+    if key == AMOM_KEY and _sanitize_amom_params(cfg.get("amom_params")) != AMOM_PARAMS_DEFAULT:
+        return "A 모멘텀 파라미터 변경"
+    if key == PAIR_KEY and set(cfg.get("pair_keys") or PAIR_KEYS_DEFAULT) != set(PAIR_KEYS_DEFAULT):
+        return "2개 조합 구성 변경"
+    if key in STRATEGY_KEYS:
+        direction = (cfg.get("directions") or {}).get(key)
+    else:
+        direction = cfg.get({CONSENSUS_KEY: "consensus_direction", PAIR_KEY: "pair_direction",
+                             SIMILARITY_KEY: "similarity_direction"}.get(key, ""))
+    return "매매 방향 변경" if direction not in (None, TRADE_DIRECTION_FOLLOW) else None
+
+
+def _adopted_verified(key: str) -> bool:
+    """검증한 설정 그대로일 때만 True. 다르면 하루 한 번 알리고 채택 옵션·추격금지를 적용하지 않는다."""
+    why = _adopted_unverified(key)
+    if not why:
+        return True
+    sig = (datetime.now(KST).date().isoformat(), key, why)
+    if sig not in _unverified_warned:
+        _unverified_warned.add(sig)
+        msg = f"{STRATEGY_NAME.get(key, key)}: {why} - 검증한 설정과 달라 채택 옵션·추격금지를 적용하지 않습니다"
+        logger.warning(f"[채택옵션] {msg}")
+        notify_alert("warning", msg)
+    return False
+
+
 def _amom_chase_adopted() -> bool:
     try:
-        return _adopted_opts().get("amom_chase", False) is True      # 판정 통과 기록이 있을 때만(다른 전략과 동일)
+        return _adopted_opts().get("amom_chase", False) is True and _adopted_verified(AMOM_KEY)      # 판정 통과 기록이 있을 때만
     except Exception as e:
         logger.warning(f"[채택옵션] 파일 읽기 실패 - 추격금지는 켠 채로 둡니다: {e}")
         return True
@@ -11243,7 +11277,7 @@ def _amom_chase_adopted() -> bool:
 
 def _adopted_chase(key: str) -> bool:
     try:
-        return key in (_adopted_opts().get("chase") or [])
+        return key in (_adopted_opts().get("chase") or []) and _adopted_verified(key)
     except Exception as e:
         logger.warning(f"[채택옵션] 파일 읽기 실패 - 추격금지는 켠 채로 둡니다: {e}")
         return True
@@ -11261,9 +11295,12 @@ def _adopted_block_reason(key: str, d: int, hhmm: str, entries, done=None) -> Op
     done = 오늘 청산 완료 거래 [방향, 손익원, 원가원, 청산 "HH:MM"] (청산 순)."""
     data = _adopted_opts()
     # amom·조합4개 레그는 신호 단계에서 추격금지를 적용하므로 여기서는 제외
-    if d > 0 and key not in (AMOM_KEY, S15M_KEY) + S15_B_LEG_KEYS and key in (data.get("chase") or []) and _chase_now():
-        return "채택 옵션: 추격금지(지수 +1% 이상)"
+    chase = d > 0 and key not in (AMOM_KEY, S15M_KEY) + S15_B_LEG_KEYS and key in (data.get("chase") or [])
     opt = (data.get("strategies") or {}).get(key)
+    if not (chase or opt) or not _adopted_verified(key):
+        return None
+    if chase and _chase_now():
+        return "채택 옵션: 추격금지(지수 +1% 이상)"
     if not opt:
         return None
     side, start, end, most = opt[:4]

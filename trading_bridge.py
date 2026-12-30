@@ -10,6 +10,7 @@ import pickle
 import sys
 import types
 import engine
+import strategies
 
 
 # ======================================================================
@@ -42,7 +43,10 @@ def apply(days):
     for recs in days.values():
         for key in list(recs):
             if not key.startswith("sw") and key != "s15":
-                recs[key] = _rec(_limit(key, recs[key]["tr"]), recs[key])
+                raw = recs[key]["tr"]
+                recs[key] = _rec(_limit(key, raw), recs[key])
+                if len(recs[key]["tr"]) != len(raw):
+                    recs[key]["raw"] = raw      # 옵션은 제한 전 거래에 먼저 적용(봇과 같은 순서)
         legs = [recs[k] for k in ("s15a", "s15b", "s15c", "s15d") if k in recs]
         if "s15" in recs and len(legs) == 4:
             recs["s15"] = _rec([[t[0], t[1], t[2], t[3] / 4, t[4] / 4] for r in legs for t in r["tr"]], recs["s15"])
@@ -204,12 +208,46 @@ _day = [None]            # 지금 재현 중인 날짜
 _chase = [False]         # 추격금지: 지수가 당일 첫 값 +1% 이상이면 KODEX200 신규매수 안 함
 CHASE_BP = 100.0
 
+_flt = [()]              # 화면에서 켠 필터 ("ch", "dir", "vote")
+_own = [False]           # 조합4개 레그는 _s15_hist 안에서 직접 적용(공통 적용 건너뜀)
+_states = {}
+
+def _screen_filters():
+    return tuple(n for n, on in (("ch", engine.FILTER_CH), ("dir", engine.FILTER_DIR), ("vote", engine.FILTER_VOTE)) if on)
+
+def _channel_at(m, points, sec):
+    """sec 까지 마감된 3분봉의 (채널 방향, 볼린저 방향)."""
+    hit = _states.get(id(points))
+    if hit is None or hit[0] is not points or hit[1] != len(points):
+        hit = _states[id(points)] = (points, len(points), strategies.channel_states(
+            [m._secs(p["t"]) for p in points], [p.get("k200") for p in points]))
+    ends, ch, bb = hit[2]
+    j = bisect.bisect_right(ends, sec) - 1
+    return (ch[j], bb[j]) if j >= 0 else (0, 0)
+
 def _live_fills(m):
     """(v47) 재현 체결을 실매매에 맞춘다. 반환: 원래 함수로 되돌리는 함수.
     - 정지 중 평가를 버리지 않고, 주문은 재개 시각에 체결(main_trading _halt_late_sec 규칙)
     - 마감 청산 = 15:25 시장가 -> 15:30 종가 단일가 = 공식 종가"""
     keep = m._rb_in_halt, m._rb_open, m._rb_close
+    keep_run, keep_flow = m._rb_run_changes, m._flow_same
+    sized = [False, 0]          # 분할 비중 전략 실행 중인지, 마지막으로 사려는 방향
+
+    def run_(points, tss, halts, hist, spec=None):
+        before = sized[0]
+        sized[0] = bool(_flt[0]) and (spec or {}).get("kind") in ("pce", "ramp")
+        try:
+            return keep_run(points, tss, halts, hist, spec)
+        finally:
+            sized[0] = before
+
+    def flow_(points, t):       # 분할 비중 전략은 신규 진입 때만 판정(비중 줄이기는 막지 않음)
+        if sized[0] and not _own[0] and not strategies.filtered_target(
+                sized[1], 0, *_channel_at(m, points, resume(points, t)), _flt[0]):
+            return True
+        return keep_flow(points, t)
     spans = {}
+    halt_spans = m._rb_halt_spans
 
     def resume(points, sec):
         hit = spans.get(id(points))
@@ -219,6 +257,9 @@ def _live_fills(m):
 
     def open_(points, tss, slot, d, mult):
         at = resume(points, slot)
+        sized[1] = d
+        if _flt[0] and not sized[0] and not _own[0] and not strategies.filtered_target(d, 0, *_channel_at(m, points, at), _flt[0]):
+            return None
         if _chase[0] and d > 0:
             first = next((p["idx"] for p in points if p.get("idx")), None)
             now = m._rb_px_at(points, tss, at, "idx")
@@ -227,6 +268,13 @@ def _live_fills(m):
         return keep[1](points, tss, at, d, mult)
 
     def close_(points, tss, pos, slot, final=False):
+        if "dir" in _flt[0] and not _own[0]:
+            until = m._secs(m.RB_FINAL_CLOSE) if final else slot
+            cut = next((t for t in range(9 * 3600 + 1800, min(until, 15 * 3600 + 1), 1800)
+                        if t >= pos["t"] + 3600 and _channel_at(m, points, t)[0] != pos["dir"]
+                        and not any(a <= t < (b or 10 ** 9) for a, b in halt_spans(points))), None)
+            if cut is not None:
+                return keep[2](points, tss, pos, cut)
         if not final:
             return keep[2](points, tss, pos, resume(points, slot))
         tr = keep[2](points, tss, pos, slot, final=True)
@@ -236,9 +284,11 @@ def _live_fills(m):
         return tr
 
     m._rb_in_halt, m._rb_open, m._rb_close = (lambda s, sec: False), open_, close_
+    m._rb_run_changes, m._flow_same = run_, flow_
 
     def restore():
         m._rb_in_halt, m._rb_open, m._rb_close = keep
+        m._rb_run_changes, m._flow_same = keep_run, keep_flow
     return restore
 
 def _turnover(m, points, tss, tr, n):
@@ -260,7 +310,8 @@ def _per_day_basis(m, data, days, cap):
         k = cap / n if n else 1.0
         out[ds] = {key: dict(r, pnl=r["pnl"] * k, long=r.get("long", 0) * k, inv=r.get("inv", 0) * k,
                              turn=_turnover(m, points, tss, r.get("tr", []), n),
-                             tr=[[s, i, o, q, v * k] for s, i, o, q, v in r.get("tr", [])])
+                             tr=[[s, i, o, q, v * k] for s, i, o, q, v in r.get("tr", [])],
+                             **({"raw": [[s, i, o, q, v * k] for s, i, o, q, v in r["raw"]]} if "raw" in r else {}))
                    for key, r in recs.items()}
     return out
 
@@ -329,13 +380,25 @@ def _basic(m, key, points, tss, shift):
 BASIC = {"personal": "개인", "personal_rev": "개인반전", "foreign": "외국인", "institution": "기관",
          "consensus": "다수결", "pair": "2개 조합", "similarity": "유사도 최고", "idx_momentum": "지수 모멘텀", "s5u": "S5U"}
 
-def _s15_hist(m, leg, bd, halts, points, tss):
+def _flow_forced(m, points, sec):
+    """화면 설정과 무관하게 개인·지수 동행 필터를 판정."""
+    keep, m.FILTER_FLOW_SAME = m.FILTER_FLOW_SAME, True
+    try:
+        return m._flow_same(points, sec)
+    finally:
+        m.FILTER_FLOW_SAME = keep
+
+def _s15_hist(m, leg, bd, halts, points, tss, flt=None):
     """조합4개 레그 1개의 하루 방향 변경 목록(strategy15.py 규칙, 최소보유·손절 포함)."""
     S, spec = m.S15, m.S15.LEG_SPECS[leg]
     pos, entry_t, entry_px, realized, hist = 0, None, None, 0.0, []
     fill_sec = 0
     slots = {(x - 9 * 3600) // 60 - bd["t0"] for x in m._s15_slots(bd["t0"])}
     spans = m._rb_halt_spans(points)
+    if flt is None:                                            # 원본 레그 = 화면에서 켠 필터
+        flt, flow_on = _flt[0], m.FILTER_FLOW_SAME
+    else:                                                      # 비교 버전 = 화면 설정과 무관
+        flow_on = "flow" in flt
     for t in range(bd["n"]):
         sec = 9 * 3600 + (bd["t0"] + t) * 60
         if sec > m.S15_LAST_EVAL_SEC:
@@ -354,7 +417,9 @@ def _s15_hist(m, leg, bd, halts, points, tss):
         tgt = S.leg_signal(leg, bd["g"], t)["tgt"]
         if _chase[0]:
             tgt = m._s15_chase_adjust(tgt, pos, bd["g"]["x"], t, CHASE_BP)
-        if tgt and tgt != pos and m._flow_same(points, sec):      # 필터1: 신규 진입 대신 현금
+        tgt = strategies.filtered_target(tgt, pos, *_channel_at(m, points, sec), flt)
+        blocked = flow_on and tgt and tgt != pos and _flow_forced(m, points, sec)
+        if blocked:
             tgt = 0
         if tgt is None or not S.allowed_change(pos, tgt, t, entry_t, spec["min_hold"]):
             continue
@@ -410,10 +475,17 @@ def _file_strategies(m, raw_points, points, tss, halts, prev_idx, prev_s15):
         bd = dict(bd, points=points)
     trades = lambda h: m._rb_run_changes(points, tss, halts, h)
     if bd:
-        legs = {k: trades(_s15_hist(m, k, bd, halts, points, tss)) for k in m.S15.LEG_KEYS}
-        for k, tr in legs.items():
-            out[k] = m._rb_rec(tr)
-        out["s15"] = m._rb_rec([t for tr in legs.values() for t in m._rb_scale(tr, m.S15_LEG_WEIGHT)])
+        _own[0] = True
+        try:
+            legs = {k: trades(_s15_hist(m, k, bd, halts, points, tss)) for k in m.S15.LEG_KEYS}
+            for k, tr in legs.items():
+                out[k] = m._rb_rec(tr)
+            out["s15"] = m._rb_rec([t for tr in legs.values() for t in m._rb_scale(tr, m.S15_LEG_WEIGHT)])
+            for leg in m.S15.LEG_KEYS:                                      # 레그별 필터 비교
+                for v, (_name, flt) in strategies.FILTER_VARIANTS.items():
+                    out[leg + "_" + v] = m._rb_rec(trades(_s15_hist(m, leg, bd, halts, points, tss, flt)))
+        finally:                    # 오류가 나도 다른 전략의 필터가 꺼진 채 남지 않게
+            _own[0] = False
         if m.AM_AVAILABLE:
             am = trades(_amom_hist(m, bd, halts, prev_idx))
             out["amom"] = m._rb_rec(am)
@@ -443,6 +515,8 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
     m._a8_prior_days = lambda today: [d for d in dates if d < today]
     restore = _live_fills(m)
     _chase[0] = bool(chase)
+    _flt[0], _own[0] = _screen_filters(), False
+    _states.clear()
     days, mkt, sel, errors, used = {}, {}, {}, {}, 0
     prev_s15, order = None, sorted(data)
     extra = [k for k in m.V_VARIANTS if not k.startswith("sw") and k != "cb3"]
@@ -450,7 +524,7 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
     here = os.path.dirname(os.path.abspath(__file__))
     # pickle 은 읽을 때 코드를 실행할 수 있어 자료 폴더(공용)가 아닌 앱 전용 폴더에만 둔다
     cache_path = os.path.join(cache_dir or here, os.path.basename(os.path.abspath(path)) + ".d%ds%d%s%s.trading_cache.pkl" % (delay, slip, "c" if chase else "",
-                              "f%d%d" % (engine.FILTER_FLOW_SAME, engine.FILTER_CONS_IDX)))
+                              "f%d%d" % (engine.FILTER_FLOW_SAME, engine.FILTER_CONS_IDX) + "".join(_screen_filters())))
     try:
         with open(cache_path, "rb") as f:
             cache = pickle.load(f)
@@ -530,14 +604,17 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
         _say[0] = None
         _day[0] = None
         _chase[0] = False
+        _flt[0], _own[0] = (), False
+        _states.clear()
         restore()
     for k in _no_x_data(m, data):          # X 자료가 없는 전략은 중립 처리된 값이라 순위에서 뺀다
         for r in days.values():
             r.pop(k, None)
     bad = set(errors)               # 일부 날짜라도 오류가 난 전략은 그날 0원이 되므로 순위에서 뺀다
     if "s15/amom" in bad:
-        bad |= set(m.S15.LEG_KEYS) | {"s15", "s15m", "amom", "amom_a1"}
-    elif bad & set(m.S15.LEG_KEYS):
+        bad |= set(m.S15.LEG_KEYS) | {"s15", "s15m", "amom", "amom_a1"} | set(strategies.FILTER_KEYS)
+    bad |= {k for k in strategies.FILTER_KEYS if k.split("_")[0] in bad}
+    if bad & set(m.S15.LEG_KEYS):
         bad.add("s15")
     for r in days.values():
         for k in bad:
@@ -549,7 +626,7 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
     market = _market(data, days)
     ups = {d["date"]: d["up"] for d in market}       # 상승·하락일 = 지수 종가 vs 전일 종가(상세분석과 같은 기준)
     rows = []
-    for key in sorted({k for r in days.values() for k in r}):
+    for key in sorted({k for r in days.values() for k in r} - set(strategies.FILTER_KEYS)):
         st = m._rb_period_stats(rb, key)
         a = st["all"]
         rows.append({"key": key, "name": FILE_NAMES.get(key) or BASIC.get(key) or m.SWV_LABELS.get(key) or key, "pnl": a["pnl"],

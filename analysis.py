@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """상세분석·옵션 판정·장중 전략 통합. 통합: trading_opt.py + option_gate.py + unified.py"""
 import itertools
+import json
+import os
 import trading_bridge as tb
 import trading_bridge as live_rules
 from engine import mdd
@@ -24,7 +26,7 @@ GRID = (("상품", ("양방향", "KODEX200만", "인버스만")),
         ("하루 최대 거래", (None, 1)),
         ("일 손실 시 중단", (None, 0.5, 1.0)),          # 기준 금액 대비 %
         ("연속 손실 종료(회)", (None, 2)),
-        ("손실 후 재진입금지(분)", (None, 30)))
+        ("손실 후 재진입금지(분)", (None,)))     # 봇은 대기 뒤 늦게 진입하는데 재현은 거래를 버려 검증 불가
 DEFAULT = tuple(v[0] for _, v in GRID)
 CHOICES = (GRID[0][1],                                  # 화면에서 누를 때마다 차례로 바뀌는 값(수동 설정)
            (None, "10:00", "10:30", "11:00"),            # 시작: 그 전에 진입한 거래를 뺀다(지연 진입은 계산하지 않음)
@@ -69,6 +71,8 @@ def filter_day(day, key, opt, base):
     """하루치 기록 {전략키: 기록}에서 옵션을 적용한 거래. 조합4개는 레그별로 적용한 뒤 1/4 씩 합친다."""
     if opt == DEFAULT:
         return day.get(key, {}).get("tr", [])
+    if "raw" in day.get(key, {}):                # 옵션으로 막힌 신호는 매수 횟수에 넣지 않는다
+        return tb._limit(key, _filter(day[key]["raw"], opt, base))
     if key == "s15" and all(k in day for k in LEGS):
         return [[t[0], t[1], t[2], t[3] / 4, t[4] / 4] for k in LEGS for t in _filter(day[k]["tr"], opt, base)]
     if key == "s15" or key.startswith("sw"):          # 합친 기록: 거래 하나씩 판단하는 옵션(상품·시간)만
@@ -234,6 +238,7 @@ EPS = 0.5             # 원
 START = 1             # '신규진입 시작'은 늦게 들어갔을 때의 가격 기록이 없어 판정 제외
 GATE_CHASE = "추격금지"
 NO_EFFECT = "영향 없음"
+WAIT = 6               # '재진입금지'는 봇과 같게 재현되지 않아 판정 제외
 PER_TRADE = 3         # GRID 의 앞 3개(상품·시작·마감)는 거래 하나씩 판단한다
 
 
@@ -294,7 +299,7 @@ def judge(data, key):
     can_count = countable(data["recs"], key)
     gap = data["capital"] * MIN_GAIN
     for i, (name, _) in enumerate(GRID):
-        if i == START:
+        if i in (START, WAIT):
             continue
         for v in CHOICES[i]:
             if v == DEFAULT[i]:
@@ -331,12 +336,17 @@ def resolve(data, key, saved=None, frozen=None):
     pre = ""
     if saved is not None:
         saved = tuple(saved)
+    if saved is not None and (saved[START] is not None or saved[WAIT] is not None):     # 봇과 같게 검증 불가
+        saved, pre = None, "저장값 제외(진입 시작·재진입금지는 검증 불가)·"
+    if saved is not None:
         if saved == DEFAULT:
             return saved, "저장"
         on, n = _run(data, key, saved)
         if enough(n) and passes(on, _run(data, key, DEFAULT)[0], data["capital"] * MIN_GAIN):
             return saved, "저장"
         pre = "저장값 탈락·"
+    if frozen is not None and key in frozen and frozen[key][0][WAIT] is not None:
+        del frozen[key]          # 종전에 고정한 재진입금지 채택은 버리고 다시 판정
     if frozen is not None and key in frozen:
         opt, since = tuple(frozen[key][0]), frozen[key][1]
         on, n = _run(data, key, opt)          # 고정값도 지금 자료에서 기준을 통과해야 적용
@@ -361,7 +371,149 @@ def chase(on_data, off_data, key):
             return None
     k = on_data["capital"] / off_data["capital"]
     on, off = _base(on_data, key), [v * k for v in _base(dict(off_data, market=on_data["market"]), key)]
-    return _row(GATE_CHASE, "적용", on, off, passes(on, off, on_data["capital"] * MIN_GAIN), NO_EFFECT if same(on, off) else "")
+    n = list(map(len, _trades(on_data, key)))
+    ok = enough(n) and passes(on, off, on_data["capital"] * MIN_GAIN)
+    note = NO_EFFECT if same(on, off) else "" if enough(n) else "구간 거래 %d건 미만" % MIN_TRADES
+    return _row(GATE_CHASE, "적용", on, off, ok, note)
+
+
+# ---- 앱·checks.py·봇 공통 채택 ----
+ADOPTED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adopted_options.json")
+
+
+def bot_key(key):
+    return "similarity_top" if key == "similarity" else key
+
+
+def tradable(key):
+    """봇이 주문하는 전략만 옵션 대상. 조합4개 합산(s15)은 레그별로 판정한다."""
+    return key != "s15" and bot_key(key) in tb._load().ALL_LEDGER_KEYS
+
+
+def opts_for(run, saved=None, frozen=None):
+    """{재현키: 적용 옵션}."""
+    keys = sorted({k for r in run["recs"].values() for k in r})
+    return {k: resolve(run, k, (saved or {}).get(k), frozen)[0] for k in keys if tradable(k)}
+
+
+def apply_opts(run, opts):
+    """옵션을 적용한 사본(원본 유지). 조합4개는 레그에서 다시 만든다."""
+    opts = {k: o for k, o in opts.items() if o != DEFAULT}
+    if not opts:
+        return dict(run)
+    recs, changed = {}, set(opts)
+    if changed & set(LEGS):
+        changed.add("s15")
+    for d, day in run["recs"].items():
+        new = dict(day)
+        for k, o in opts.items():
+            if k not in day:
+                continue
+            old = day[k]
+            kept = filter_day(day, k, o, run["capital"])
+            q = sum(t[3] for t in old.get("tr", []))
+            new[k] = tb._rec(kept, old)
+            new[k].pop("raw", None)
+            if "turn" in old:
+                new[k]["turn"] = old["turn"] * (sum(t[3] for t in kept) / q if q else 0.0)
+        if "s15" in new and "s15" in changed and all(k in new for k in LEGS):
+            tr = [[t[0], t[1], t[2], t[3] / 4, t[4] / 4] for k in LEGS for t in new[k].get("tr", [])]
+            new["s15"] = dict(tb._rec(tr, new["s15"]), turn=sum(new[k].get("turn", 0.0) for k in LEGS) / 4)
+        recs[d] = new
+    out = dict(run, recs=recs)
+
+    def row(r):
+        if r["key"] not in changed:
+            return dict(r)
+        got = [(m["up"], recs[m["date"]][r["key"]]) for m in run["market"] if r["key"] in recs.get(m["date"], {})]
+        w = sum(x.get("wins", 0) for _, x in got)
+        n = w + sum(x.get("losses", 0) for _, x in got)
+        return dict(r, pnl=sum(x.get("pnl", 0.0) for _, x in got), trades=sum(x.get("trades", 0) for _, x in got),
+                    win=100.0 * w / n if n else None, up=sum(x.get("pnl", 0.0) for u, x in got if u),
+                    down=sum(x.get("pnl", 0.0) for u, x in got if not u))
+
+    for part in ("rows", "night_rows", "hidden_rows"):
+        if part in run:
+            out[part] = [row(r) for r in run[part]]
+    return out
+
+
+def _read_adopted(path):
+    """없으면 {}, 읽을 수 없으면 None."""
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_adopted(path, data):
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+def load_adopted(path=None):
+    return _read_adopted(path or ADOPTED_FILE) or {}
+
+
+def update_adopted(path=None, **fields):
+    """저장 옵션(saved)·고정값(frozen)·수동 추격금지(chase_manual)를 파일에도 반영. 봇 적용값은 다음 판정 때 바뀐다."""
+    path = path or ADOPTED_FILE
+    old = _read_adopted(path)
+    if old and os.path.exists(path):
+        _write_adopted(path, dict(old, **fields))
+
+
+def export_adopted(on, off, saved=None, frozen=None, manual=None, path=None, force=False):
+    """봇이 읽는 채택 파일 저장(추격금지 ON/OFF 재현, 지연 1분·1틱 기준). 반환 (저장 여부, 안내, 내용).
+    saved·frozen·manual 이 None 이면 기존 파일 값을 잇는다. force=True 면 더 짧거나 오래된 자료도 저장."""
+    path = path or ADOPTED_FILE
+    if not (engine.FILTER_FLOW_SAME and engine.FILTER_CONS_IDX):
+        return False, "화면 필터가 봇 기본값과 달라 저장하지 않았습니다", None
+    if len(off["market"]) < MIN_DAYS:
+        return False, "거래일 %d일 미만이라 저장하지 않았습니다" % MIN_DAYS, None
+    old = _read_adopted(path)
+    if old is None:
+        return False, "기존 파일이 손상돼 덮어쓰지 않았습니다. 확인 후 삭제하세요(손상 중에는 봇이 신규 진입을 막습니다)", None
+    start, asof, count = off["market"][0]["date"], off["market"][-1]["date"], len(off["market"])
+    if not force:
+        if old.get("asof", "") > asof:
+            return False, "기존 파일(%s)이 더 최신이라 유지했습니다" % old["asof"], old
+        if count < old.get("days", 0) or start > old.get("start", "9999"):
+            return False, ("자료가 기존보다 짧아 유지했습니다(%s부터 %d일 < %s부터 %d일)"
+                           % (start, count, old.get("start"), old.get("days", 0))), old
+    saved = dict(old.get("saved", {}) if saved is None else saved)
+    manual = dict(old.get("chase_manual", {}) if manual is None else manual)
+    frozen = dict(old.get("frozen", {})) if frozen is None else frozen
+    picked, chased, seen = {}, [], set()
+    for key in sorted({k for r in off["recs"].values() for k in r}):
+        if not tradable(key):
+            continue
+        seen.add(bot_key(key))
+        c = chase(on, off, key)
+        use = manual.get(key, bool(c and c["ok"]))
+        opt = resolve(on if use else off, key, saved.get(key), frozen)[0]
+        if use:
+            chased.append(bot_key(key))
+        if opt != DEFAULT:
+            picked[bot_key(key)] = list(opt)
+    # 이번 재현에서 빠진 전략(오류·자료 부족)은 기존 제한을 지우지 않는다
+    for k, v in old.get("strategies", {}).items():
+        v = list(v[:WAIT]) + [None]
+        if k not in seen and v != list(DEFAULT):
+            picked[k] = v
+    chased += [k for k in old.get("chase", []) if k not in seen]
+    data = {"asof": asof, "start": start, "days": count, "strategies": picked, "chase": chased, "amom_chase": "amom" in chased,
+            "frozen": frozen, "saved": {k: list(v) for k, v in saved.items()}, "chase_manual": manual}
+    if old and old != data:
+        with open(path + ".bak", "w", encoding="utf-8") as f:
+            json.dump(old, f, ensure_ascii=False, indent=1)
+    _write_adopted(path, data)
+    return True, "옵션 %d개 · 추격금지 %d개 (%s 기준)" % (len(picked), len(chased), asof), data
 
 
 def opt_label(opt):
@@ -425,29 +577,25 @@ def run_all(*a, **k):
         return trading_bridge.run_all(*a, **k)
 
 
+def engine_variants():
+    from strategies import FILTER_KEYS      # 필터 비교 기록은 해당 레그 설정을 따른다
+    return FILTER_KEYS
+
+
 def auto_chase(path, delay, slip, cache_dir=None, progress=None):
     """전략별 추격금지 자동 판정(전반·중반·후반 모두 ON 이 더 나을 때만 적용). 반환 (해제할 키 집합, {True: ON 재현, False: OFF 재현}). 전체 자료 기간 기준."""
     delay, slip = min(20, max(0, int(delay))), max(0, int(slip))
     say = progress or (lambda s: None)
     runs = {flag: run_all(path, progress=lambda s, f=flag: say("추격금지 %s 비교 · %s" % ("ON" if f else "OFF", s)),
                           delay=delay, slip=slip, cache_dir=cache_dir, chase=flag) for flag in (True, False)}
-    days = [d["date"] for d in runs[True]["market"]]
-
-    def daily(run, key):
-        return {d: r[key].get("pnl", 0.0) for d, r in run["recs"].items() if key in r}
-
-    keys = {k for r in runs[True]["recs"].values() for k in r} - {"s15"}      # 조합4개 는 하위 전략을 따른다
-    pick = lambda got: [got.get(d, 0.0) for d in days]
-    def drop(on, free, base=runs[True]["capital"]):       # 세 구간 모두 흑자·개선이 아니면 해제
-        return not passes(on, free, base * MIN_GAIN)
-
-    off = {k for k in keys if drop(pick(daily(runs[True], k)), pick(daily(runs[False], k)))}
+    keys = {k for r in runs[True]["recs"].values() for k in r} - {"s15"} - set(engine_variants())      # 조합4개 는 하위 전략을 따른다
+    off = {k for k in keys if not (chase(runs[True], runs[False], k) or {}).get("ok")}
     try:                                    # 종가 매수 규칙은 봇 재현이 없어 engine 으로 비교
         raw = engine.load_cached(path, cache_dir=cache_dir, progress=say)
         res = {flag: engine.run_backtest(raw, ["규칙1", "규칙2"], delay=delay, slip=slip, chase=flag) for flag in (True, False)}
         for name in ("규칙1", "규칙2"):
             v = {flag: {d["date"]: d["vals"][name] for d in res[flag]["daily"]} for flag in res}
-            if drop(*([v[f].get(d, 0.0) for d in res[True]["dates"]] for f in (True, False)), engine.CAPITAL):
+            if not passes(*([v[f].get(d, 0.0) for d in res[True]["dates"]] for f in (True, False)), engine.CAPITAL * MIN_GAIN):
                 off.add("M:" + name)
     except Exception:
         traceback.print_exc()
@@ -467,17 +615,17 @@ def build(path, want, delay, slip, chase, cache_dir=None, progress=None, off=(),
         return runs[flag]
 
     def chosen(r, key):
-        return resolve(r, key, (opts or {}).get(key), frozen) if apply else (DEFAULT, "")
+        return resolve(r, key, (opts or {}).get(key), frozen) if apply and tradable(key) else (DEFAULT, "")
 
-    def take(flag, key, force=None):
+    def take(flag, key):
         r = get(flag)
         if key in r["errors"] or "s15/amom" in r["errors"] and key != "pce":
             raise ValueError("봇 재현 실패(%s): %s" % (key, r["errors"].get(key) or r["errors"]["s15/amom"]))
         k = engine.CAPITAL / r["capital"]
         out = {"pnl": {}, "tr": {}, "turn": {}}
-        opt, src = force or chosen(r, key)
+        opt, src = chosen(r, key)
         if used is not None and (opt != DEFAULT or "탈락" in src):
-            used["s15" if force else key] = (opt, src)
+            used[key] = (opt, src)
         for d in r["market"]:
             rec = r["recs"].get(d["date"], {}).get(key)
             if rec is None:
@@ -508,13 +656,12 @@ def build(path, want, delay, slip, chase, cache_dir=None, progress=None, off=(),
             prev = day
         return out
 
-    def take_b(flag):
-        """조합4개. 하위 전략 중 추격금지를 해제한 것이 있으면 4개를 각각 설정대로 가져와 1/4 씩 합친다."""
+    def take_b(flag, skip=off):
+        """조합4개. 옵션 적용 중이거나 추격금지를 해제한 레그가 있으면 4개를 각각(봇과 같이) 가져와 1/4 씩 합친다."""
         legs = ("B-1", "B-2", "B-3", "B-4")
-        if not (flag and set(legs) & set(off)):
+        if not (apply or flag and set(legs) & set(skip)):
             return take(flag, "s15")
-        whole = chosen(get(flag), "s15")          # 레그를 나눠 가져와도 조합4개 옵션을 따른다
-        parts = [take(n not in off, BOT[n], whole) for n in legs]
+        parts = [take(flag and n not in skip, BOT[n]) for n in legs]
         days = sorted(set.intersection(*(set(p["pnl"]) for p in parts)))
         return {"pnl": {d: sum(p["pnl"][d] for p in parts) / 4 for d in days},
                 "turn": {d: sum(p["turn"][d] for p in parts) / 4 for d in days},
@@ -528,8 +675,8 @@ def build(path, want, delay, slip, chase, cache_dir=None, progress=None, off=(),
         elif key in BOT:
             res[key] = take(flag, BOT[key])
         elif key == "2":
-            res[key] = take(True, "s15")
+            res[key] = take_b(True, ())
         elif key in ("1", "1+2"):
-            res[key] = blend(take(True, "s15") if key == "1+2" else take_b(bool(chase)),
+            res[key] = blend(take_b(True, ()) if key == "1+2" else take_b(bool(chase)),
                              take(bool(chase) and "A2" not in off, "amom"))
     return res

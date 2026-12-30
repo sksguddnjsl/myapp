@@ -182,6 +182,58 @@ def loss_hit(entry_px: float, px: float, realized: float, limit_bp: float) -> bo
 
 
 # ------------------------------------------------------------------
+# 조합4개 레그 비교용 진입 필터(백테스트 전용, 실매매 미적용)
+# ------------------------------------------------------------------
+BAR_SEC, BAR_N, BB_WIDTH, VOTE_MIN = 180, 20, 2.0, 0.65
+FILTER_VARIANTS = {                      # 키: (표시 이름, 적용 필터)
+    "f_base": ("필터 없음", ()),
+    "f_ch": ("1.채널 방향", ("ch",)),
+    "f_dir": ("1+2.방향 일치", ("ch", "dir")),
+    "f_flow": ("3.개인·지수 동행", ("flow",)),
+    "f_vote": ("4.다수결 65%", ("vote",)),
+    "f_all": ("1~4 모두", ("ch", "dir", "flow", "vote")),
+}
+FILTER_KEYS = tuple(leg + "_" + v for leg in LEG_KEYS for v in FILTER_VARIANTS)     # 재현 기록 키
+
+
+def channel_states(secs: list, prices: list):
+    """당일 표본 -> (3분봉 마감 시각, 채널 방향, 볼린저 방향). 방향은 반대 돌파 전까지 유지, 돌파 전은 0."""
+    bars = {}
+    for s, p in zip(secs, prices):
+        if p and s >= 9 * 3600:
+            bars[s // BAR_SEC] = p                       # 봉 안의 마지막 값 = 종가
+    ends, ch, bb, closes, c, b = [], [], [], [], 0, 0
+    for i in sorted(bars):
+        x, prev = bars[i], closes[-BAR_N:]
+        closes.append(x)
+        if len(prev) == BAR_N:                           # 직전 20개 봉(현재 봉 제외)
+            c = 1 if x > max(prev) else -1 if x < min(prev) else c
+        last = closes[-BAR_N:]
+        if len(last) == BAR_N:                           # 볼린저: 현재 봉 포함 20개, 2σ
+            mid = sum(last) / BAR_N
+            sd = math.sqrt(sum((v - mid) ** 2 for v in last) / BAR_N)
+            b = 1 if x > mid + BB_WIDTH * sd else -1 if x < mid - BB_WIDTH * sd else b
+        ends.append((i + 1) * BAR_SEC)
+        ch.append(c)
+        bb.append(b)
+    return ends, ch, bb
+
+
+def filtered_target(tgt, pos: int, ch: int, bb: int, flt):
+    """레그 목표에 필터 1·2·4 적용(3번은 호출 쪽). 0 = 보유 안 함(청산은 최소보유 이후)."""
+    if tgt is None:
+        return None
+    if "dir" in flt and tgt != ch:                       # 2. 방향 다름·돌파 없음
+        return 0
+    if tgt and tgt != pos:
+        if "ch" in flt and ch and tgt != ch:             # 1. 채널 반대 방향 신규 진입 금지
+            return 0
+        if "vote" in flt and [tgt, ch, bb].count(tgt) / 3 < VOTE_MIN:    # 4. 채널·볼린저·30분 중 2표
+            return 0
+    return tgt
+
+
+# ------------------------------------------------------------------
 # 아래는 검증 전용(봇은 사용하지 않는다)
 # ------------------------------------------------------------------
 def _simulate_leg(leg: str, g: dict, k: list, v: list) -> float:

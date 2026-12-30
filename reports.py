@@ -1787,6 +1787,49 @@ def _detail_fill(ws, title, text, cell):
         ws.append(row)
 
 
+# 필터 ON/OFF 비교: (열 이름, 켜는 필터)
+FILTER_CASES = (("모두 OFF", ()), ("1.채널", ("CH",)), ("2.방향일치", ("DIR",)), ("3.동행", ("FLOW_SAME",)),
+                ("4.다수결", ("VOTE",)), ("1~4 모두", ("CH", "DIR", "FLOW_SAME", "VOTE")))
+
+
+def filter_sheets(runs, amount, start=None, end=None):
+    """runs = {열 이름: trading_bridge.run_all 결과} -> [(시트 이름, 탭 구분 글)]."""
+    import engine
+    base = runs[FILTER_CASES[0][0]]
+    dates = [d["date"] for d in base["market"] if (not start or d["date"] >= start) and (not end or d["date"] <= end)]
+    if not dates:
+        raise ValueError("선택한 구간에 자료가 없습니다")
+    half = len(dates) // 2
+    num = lambda v: format(round(v), ",")
+    labels = [c[0] for c in FILTER_CASES]
+    summary = ["=== 필터별 총손익 (%s원 · %s ~ %s · %d일) ===" % (format(amount, ","), dates[0], dates[-1], len(dates)),
+               "\t".join(["전략"] + labels)]
+    detail = ["=== 필터별 상세 (개선 = 모두 OFF 보다 앞·뒤 절반이 모두 나음) ===",
+              "\t".join(["전략", "필터", "손익", "OFF 대비", "거래", "승률", "MDD", "앞 절반", "뒤 절반", "앞·뒤 개선"])]
+    for row in base["rows"]:
+        key, cells, off = row["key"], [], None
+        for label in labels:
+            run = runs[label]
+            k = amount / run["capital"]
+            recs = [run["recs"].get(d, {}).get(key) for d in dates]
+            if not any(recs):
+                cells.append("-")
+                continue
+            v = [(r or {}).get("pnl", 0.0) * k for r in recs]
+            n, w = (sum((r or {}).get(f, 0) for r in recs) for f in ("trades", "wins"))
+            parts = (sum(v[:half]), sum(v[half:]))
+            if label == labels[0]:
+                off = (sum(v), parts)
+            better = "-" if off is None or label == labels[0] or not half else (
+                "예" if all(a > b for a, b in zip(parts, off[1])) else "아니오")
+            cells.append(num(sum(v)))
+            detail.append("\t".join([row["name"], label, num(sum(v)), num(sum(v) - off[0]) if off else "-", str(n),
+                                     "%.0f%%" % (100.0 * w / n) if n else "-", num(engine.mdd(v)),
+                                     num(parts[0]), num(parts[1]), better]))
+        summary.append("\t".join([row["name"]] + cells))
+    return [("손익", "\n".join(summary)), ("상세", "\n".join(detail))]
+
+
 def add_sheets(wb, data, res, other, amount, k, cell):
     """상세분석 시트를 덧붙인다(전 전략, 거래 내역 포함)."""
     doc = TextDoc()
