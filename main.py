@@ -487,9 +487,17 @@ def option_verdict(rows, name, value, default):
 
 
 def mark_verdict(w, verdict):
-    """버튼 테두리와 글자를 판정 색으로. 바탕색(적용 여부)은 그대로 둔다."""
+    """버튼 테두리와 글자를 판정 색으로(바탕색은 그대로). verdict=None 이면 원래대로."""
+    old = getattr(w, "_verdict_edge", None)
+    if old:
+        w.unbind(pos=old, size=old)
+        w.canvas.after.clear()
+        w.color = w._verdict_base
+        w._verdict_edge = None
+    if verdict is None:
+        return
     col = VERDICT_COL[verdict]
-    w.color = col
+    w._verdict_base, w.color = list(w.color), col
 
     def edge(*_):
         w.canvas.after.clear()
@@ -497,6 +505,7 @@ def mark_verdict(w, verdict):
             Color(*col)
             Line(rounded_rectangle=(w.x, w.y, w.width, w.height, dp(10)), width=dp(1.4))
 
+    w._verdict_edge = edge
     w.bind(pos=edge, size=edge)
     edge()
 
@@ -2086,7 +2095,7 @@ class BacktestApp(App):
         engine.FILTER_FLOW_SAME, engine.FILTER_CONS_IDX = bool(flow), bool(cons)
         engine.FILTER_CH, engine.FILTER_DIR, engine.FILTER_VOTE, engine.FILTER_BB = (flags[2:] + [False] * 4)[:4]
 
-    def _filter_buttons(self, card):
+    def _filter_buttons(self, card, key=None, redraw=None):
         card.add_widget(_wrap("진입 필터 · 전체 전략 공통 (누르면 ON/OFF)", 11, C_MUTED))
         for i, (label, on) in enumerate((("개인·지수 동행 차단", engine.FILTER_FLOW_SAME),
                                          ("합의 시 지수 역행 차단", engine.FILTER_CONS_IDX),
@@ -2102,6 +2111,75 @@ class BacktestApp(App):
             b.bind(size=lambda x, sz: setattr(x, "text_size", (sz[0] - dp(4), None)))
             b.bind(on_release=lambda _w, i=i: self._toggle_filter(i))
             row.add_widget(b)
+            got = self._filter_runs()
+            if key is not None and i in got:
+                import analysis as gate
+                r = gate.chase(got[i][0], got[i][1], key)          # (필터 ON 재현, OFF 재현) 비교
+                verdict = option_verdict([r], r["name"], r["value"], None)[0] if r else "보류"
+                b.text += "\n" + verdict
+                b.bind(texture_size=lambda x, v: setattr(x.parent, "height", max(x.parent.height, v[1] + dp(8)))
+                       if x.parent else None)
+                mark_verdict(b, verdict)
+        if key is not None and not self._filter_runs():
+            go = _btn("진입 필터 판정 계산 (전략 전체 · 몇 분 걸림)", C_BTN, radius=10, font_size=sp(11),
+                      size_hint_y=None, height=dp(42))
+            go.bind(on_release=lambda w: self._judge_filters(w, redraw))
+            card.add_widget(go)
+
+    def _filter_runs(self):
+        """{필터 번호: (ON 재현, OFF 재현)}. 결과를 다시 계산하면 버린다."""
+        full, got = getattr(self, "_fj", (None, {}))
+        return got if full is not None and full is self.trade_full else {}
+
+    def _judge_filters(self, button, redraw):
+        """필터를 하나씩 뒤집어 다시 재현한다. 추격금지 미적용 기준."""
+        if self.run_btn.disabled or self.trade_run.disabled:
+            self._notice("계산이 끝난 뒤 눌러 주세요.")
+            return
+        full = self.trade_full
+        if not full or not full.get("path"):
+            self._notice("전체전략을 먼저 실행해 주세요.")
+            return
+        names = ("FILTER_FLOW_SAME", "FILTER_CONS_IDX", "FILTER_CH", "FILTER_DIR", "FILTER_VOTE", "FILTER_BB")
+        keep = [getattr(engine, n) for n in names]
+        path, delay, slip = full["path"], full["delay"], full["slip"]
+        self.run_btn.disabled = self.trade_run.disabled = True     # 계산 중 필터 변경·실행 차단
+        button.disabled = True
+
+        def say(text):
+            Clock.schedule_once(lambda dt: setattr(button, "text", text))
+
+        def done(got, err):
+            self.run_btn.disabled = self.trade_run.disabled = False
+            if err or full is not self.trade_full:
+                button.disabled, button.text = False, "판정 실패 · 다시 누르기"
+                if err:
+                    self._notice("필터 판정 실패: %s" % err)
+                return
+            self._fj = (full, got)
+            if button.get_root_window() is not None:
+                redraw()
+
+        def work():
+            got, err = {}, None
+            try:
+                import analysis as gate
+                run = lambda label: gate.run_all(path, progress=lambda m: say("%s · %s" % (label, m)), delay=delay,
+                                                 slip=slip, cache_dir=self.user_data_dir, chase=False)
+                base = run("기준")
+                for i, n in enumerate(names):
+                    setattr(engine, n, not keep[i])
+                    try:
+                        other = run("필터 %d/6" % (i + 1))
+                    finally:
+                        setattr(engine, n, keep[i])
+                    got[i] = (base, other) if keep[i] else (other, base)
+            except Exception as e:
+                traceback.print_exc()
+                err = "%s: %s" % (type(e).__name__, e)
+            Clock.schedule_once(lambda dt: done(got, err))
+
+        keep_awake.Thread(target=work, daemon=True).start()
 
     def _toggle_filter(self, i):
         if self.run_btn.disabled or self.trade_run.disabled:
@@ -2200,6 +2278,7 @@ class BacktestApp(App):
             os.remove(self._frozen_file())
         self._share(frozen={})
         self._show_frozen()
+        mark_verdict(self.unfreeze_btn, None)
         self._notice("채택 고정을 해제했습니다. 다음 실행에서 다시 판정합니다.")
 
     def _lock_opt(self, *_):
@@ -2269,7 +2348,7 @@ class BacktestApp(App):
             grid.add_widget(button(label if value is None else "%s\n%s" % (label, value), value is not None))
         if notes:
             card.add_widget(_wrap("\n".join(notes), 11, C_TEXT))
-        self._filter_buttons(card)
+        self._filter_buttons(card, key, lambda: self._fill_trade(key, name, best, False, opt, chase))
         import analysis as option_gate
         judged = option_gate.judge(self._raw(self.trade_full), key)
         kind = "기본" if opt == trading_opt.DEFAULT else (
@@ -2288,7 +2367,8 @@ class BacktestApp(App):
             # 진입 시작·재진입금지는 판정 대상이 아니라(봇 재현 불가) 항상 보류
             verdict, pick_v = option_verdict(judged["rows"], trading_opt.GRID[i][0], v, trading_opt.DEFAULT[i])
             verdict = verdict or "보류"
-            w.text += "\n" + verdict + (" %s" % pick_v if pick_v is not None and v == trading_opt.DEFAULT[i] else "")
+            shown_v = "변경 금지" if verdict == "금지" and v == trading_opt.DEFAULT[i] else verdict
+            w.text += "\n" + shown_v + (" %s" % pick_v if pick_v is not None and v == trading_opt.DEFAULT[i] else "")
             mark_verdict(w, verdict)
             grid.add_widget(w)
         ck = self._chase_key(key)
@@ -2323,6 +2403,15 @@ class BacktestApp(App):
         card.add_widget(_wrap("진입 시작·재진입금지는 봇과 같게 재현할 수 없어 채택에서 제외(눌러 보기만 가능)", 11, C_MUTED))
         card.add_widget(_wrap("채택 조합: %s" % option_gate.opt_label(judged["opt"]), 11, C_TEXT))
         saved = self._saved_opts().get(key)
+        # 상단 버튼: 지금 보는 전략 기준
+        mark_verdict(self.opt_chip, "권장" if judged["opt"] != trading_opt.DEFAULT else "보류")
+        frozen, state = self._load_frozen(), None
+        if key in frozen:
+            _o, why = option_gate.resolve(self._raw(self.trade_full), key, None, frozen)
+            state = "금지" if "미달" in why or "탈락" in why else "권장" if why.startswith("고정") else "보류"
+        mark_verdict(self.unfreeze_btn, state)
+        card.add_widget(_wrap("상단 버튼 색(이 전략): 매매옵션 = 채택 조합 있으면 권장, 없으면 보류 · 채택 고정 = 유지 통과 권장, 기준 탈락 금지, 고정 없음 무색",
+                              10, C_MUTED))
         if self.opt_chip.active:
             o, src = option_gate.resolve(self._raw(self.trade_full), key, saved, self._load_frozen())
             card.add_widget(_wrap("적용값: %s [%s]" % (option_gate.opt_label(o), src), 11, C_AMBER))
@@ -2508,6 +2597,8 @@ class BacktestApp(App):
         import trading_bridge; import analysis as trading_opt
         from kivy.core.window import Window
         data = self.trade_res.get("all", self.trade_res)          # 메인 전략 기록은 all 에만 있다
+        mark_verdict(self.opt_chip, None)
+        mark_verdict(self.unfreeze_btn, None)
         res = trading_bridge.detail_res(combo_data(data, [key], self.trade_amount, data["capital"]), "C", name)
         trades = [combo_data(data, [key], self.trade_amount, data["capital"])["recs"][d]["C"]["tr"] for d in res["dates"]]
         night = option_card is not None                          # 종가 매수는 장중 거래 내역이 없다
