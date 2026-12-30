@@ -572,9 +572,66 @@ UNIFIED_CHASE = ("2", "1+2")             # 추격금지를 켠 재현이 필요�
 W = 0.5                          # 전일 조합4개 손실일의 지수/0.2% 비중
 
 
+FILTER_NAMES = ("FILTER_FLOW_SAME", "FILTER_CONS_IDX", "FILTER_CH", "FILTER_DIR", "FILTER_VOTE", "FILTER_BB")
+BY_KEY = {}                      # {봇 전략키: 필터 6개 (bool)}. 없는 전략은 engine 의 공통값을 따른다
+LEGS = ("s15a", "s15b", "s15c", "s15d")
+
+
+def common_filters():
+    return tuple(bool(getattr(engine, n)) for n in FILTER_NAMES)
+
+
+def filters_of(key):
+    return BY_KEY.get(key) or common_filters()
+
+
+def _set_filters(flags):
+    for n, v in zip(FILTER_NAMES, flags):
+        setattr(engine, n, v)
+
+
+def _remix_legs(res):
+    """조합4개 = 하위 4개 기록의 합(1/4씩)."""
+    for r in res["recs"].values():
+        legs = [r.get(k) for k in LEGS]
+        if "s15" not in r or None in legs:
+            continue
+        tr = [[t[0], t[1], t[2], t[3] / 4, t[4] / 4] for x in legs for t in x.get("tr", [])]
+        r["s15"] = dict(tb._rec(tr, r["s15"]), turn=sum(x.get("turn", 0.0) for x in legs) / 4)
+    got = [(d["up"], res["recs"].get(d["date"], {}).get("s15")) for d in res.get("market", [])]
+    got = [(u, x) for u, x in got if x]
+    tq = sum(t[3] for _, x in got for t in x.get("tr", []) if t[4])
+    wq = sum(x.get("wq", 0) for _, x in got)
+    for row in res.get("rows", []):
+        if row["key"] == "s15":
+            row.update(pnl=sum(x["pnl"] for _, x in got), trades=sum(x.get("trades", 0) for _, x in got),
+                       win=100.0 * wq / tq if tq else None,
+                       up=sum(x["pnl"] for u, x in got if u), down=sum(x["pnl"] for u, x in got if not u))
+
+
 def run_all(*a, **k):
+    """공통 필터로 재현한 뒤, 따로 설정한 전략만 그 설정으로 재현한 값으로 바꾼다."""
     with LOCK:
-        return trading_bridge.run_all(*a, **k)
+        res = trading_bridge.run_all(*a, **k)
+        common, groups = common_filters(), {}
+        for key, flags in list(BY_KEY.items()):
+            if flags != common:
+                groups.setdefault(flags, set()).add(key)
+        for flags, keys in groups.items():
+            try:
+                _set_filters(flags)
+                other = trading_bridge.run_all(*a, **k)
+            finally:
+                _set_filters(common)
+            for d, recs in res["recs"].items():
+                recs.update({x: v for x, v in other["recs"].get(d, {}).items() if x in keys})
+            for part in ("rows", "night_rows"):
+                if part in res:
+                    new = {r["key"]: r for r in other.get(part, []) if r["key"] in keys}
+                    res[part] = [new.get(r["key"], r) for r in res[part]]
+        if any(keys & set(LEGS) for keys in groups.values()):
+            _remix_legs(res)
+        return res
 
 
 def engine_variants():
