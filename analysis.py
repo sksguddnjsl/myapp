@@ -639,12 +639,13 @@ def engine_variants():
     return FILTER_KEYS
 
 
-def auto_chase(path, delay, slip, cache_dir=None, progress=None):
+def auto_chase(path, delay, slip, cache_dir=None, progress=None, start=None, end=None):
     """전략별 추격금지 자동 판정(전반·중반·후반 모두 ON 이 더 나을 때만 적용). 반환 (해제할 키 집합, {True: ON 재현, False: OFF 재현}). 전체 자료 기간 기준."""
     delay, slip = min(20, max(0, int(delay))), max(0, int(slip))
     say = progress or (lambda s: None)
     runs = {flag: run_all(path, progress=lambda s, f=flag: say("추격금지 %s 비교 · %s" % ("ON" if f else "OFF", s)),
-                          delay=delay, slip=slip, cache_dir=cache_dir, chase=flag) for flag in (True, False)}
+                          delay=delay, slip=slip, cache_dir=cache_dir, chase=flag,
+                          start=start, end=end) for flag in (True, False)}
     keys = {k for r in runs[True]["recs"].values() for k in r} - {"s15"} - set(engine_variants())      # 조합4개 는 하위 전략을 따른다
     off = {k for k in keys if not (chase(runs[True], runs[False], k) or {}).get("ok")}
     try:                                    # 종가 매수 규칙은 봇 재현이 없어 core 으로 비교

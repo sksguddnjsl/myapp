@@ -1603,11 +1603,21 @@ class BacktestApp(App):
 
         chase = self.chase
 
+        start, end = self._run_range()
+
         def work():
-            res, err, _used = self._compute_trading(paths, main_path, delay, slip, chase, say, per=True)
+            res, err, _used = self._compute_trading(paths, main_path, delay, slip, chase, say, per=True,
+                                                    start=start, end=end)
             Clock.schedule_once(lambda dt: self._done_trading(res, err))
 
         keep_awake.Thread(target=work, daemon=True).start()
+
+    def _run_range(self):
+        """실행 버튼이 쓸 분석 구간 (시작, 종료). 달력·구간 버튼 값 그대로."""
+        if self.preset:
+            dates = self.avail_dates or [d["date"] for d in (self.trade_full or {}).get("market", [])]
+            return split_range(dates, self.preset)
+        return self.range_val["start"], self.range_val["end"]
 
     def _compute_trading(self, paths, main_path, delay, slip, chase, say, per=False, start=None, end=None):
         """전체전략 계산(작업 스레드용). 반환 (결과, 오류, 사용한 자료)."""
@@ -1617,7 +1627,7 @@ class BacktestApp(App):
                 say("자료 읽는 중")
                 try:
                     if per:                  # 전략별 설정을 반영(ON/OFF 비교 저장은 per=False 로 순수한 ON/OFF)
-                        runs = self._auto_chase(path, delay, slip, say)
+                        runs = self._auto_chase(path, delay, slip, say, start=start, end=end)
                     else:
                         runs = {chase: unified.run_all(path, progress=say, delay=delay, slip=slip,
                                                        cache_dir=self.user_data_dir, chase=chase,
@@ -2561,10 +2571,11 @@ class BacktestApp(App):
         except Exception:
             traceback.print_exc()
 
-    def _auto_chase(self, path, delay, slip, say):
+    def _auto_chase(self, path, delay, slip, say, start=None, end=None):
         """영향이 있는데 전반·중반·후반 모두 개선되지는 않은 전략을 해제로 판정해 저장. 반환: 재현 결과 {True/False: run}."""
         import analysis as unified
-        off, runs = unified.auto_chase(path, delay, slip, cache_dir=self.user_data_dir, progress=say)
+        off, runs = unified.auto_chase(path, delay, slip, cache_dir=self.user_data_dir, progress=say,
+                                       start=start, end=end)
         self.chase_auto = off - CHASE_COMBINED
         self._save_chase()
         return runs
