@@ -18,15 +18,21 @@ def _log(msg):
     """계산 진단 기록. 앱 외부 저장소(Android/data/org.quant.btapp/files/calc_log.txt)에 남긴다."""
     global _log_file
     line = "%s %s\n" % (time.strftime("%H:%M:%S"), msg)
-    try:
-        if _log_file is None:
-            from kivy.utils import platform
-            if platform == "android":
+    if _log_file is None:
+        # 파일 관리자에서 바로 보이도록 다운로드 폴더를 먼저 쓴다(모든 파일 접근 권한 필요).
+        # 권한이 없으면 앱 전용 폴더로 바꾼다.
+        _log_file = "/storage/emulated/0/Download/calc_log.txt"
+        try:
+            with open(_log_file, "a", encoding="utf-8") as f:
+                f.write("")
+        except Exception:
+            try:
                 from jnius import autoclass
                 act = autoclass("org.kivy.android.PythonActivity").mActivity
                 _log_file = os.path.join(act.getExternalFilesDir(None).getAbsolutePath(), "calc_log.txt")
-            else:
+            except Exception:
                 _log_file = "calc_log.txt"
+    try:
         with open(_log_file, "a", encoding="utf-8") as f:
             f.write(line)
     except Exception:
