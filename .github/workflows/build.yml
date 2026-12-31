@@ -43,10 +43,11 @@ jobs:
       - name: Verify ServiceCalc in APK
         run: |
           APK=$(ls bin/*.apk | head -1)
-          if unzip -p "$APK" 'classes*.dex' | grep -a -q "ServiceCalc"; then
-            echo "ServiceCalc found in APK"
+          # dex 안의 정확한 클래스 이름(org/quant/btapp/ServiceCalc)을 찾는다. 단순 문자열 일치는 오탐이 될 수 있다.
+          if unzip -p "$APK" 'classes*.dex' | grep -a -q "Lorg/quant/btapp/ServiceCalc;"; then
+            echo "org.quant.btapp.ServiceCalc found in APK"
           else
-            echo "ServiceCalc MISSING in APK"
+            echo "org.quant.btapp.ServiceCalc MISSING in APK"
             exit 1
           fi
       - name: Upload APK
