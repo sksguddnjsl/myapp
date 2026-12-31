@@ -40,20 +40,18 @@ jobs:
           SDK=$HOME/.buildozer/android/platform/android-sdk
           yes | $SDK/tools/bin/sdkmanager --sdk_root=$SDK "build-tools;34.0.0" || true
           buildozer -v android debug
-      - name: Verify ServiceCalc in APK
+      - name: Verify KeepAliveService in APK
         run: |
-          if ! grep -q "^services *=" buildozer.spec; then
-            echo "services disabled in buildozer.spec, skip ServiceCalc check"
-            exit 0
-          fi
           APK=$(ls bin/*.apk | head -1)
-          # dex 안의 정확한 클래스 이름(org/quant/btapp/ServiceCalc)을 찾는다.
-          if unzip -p "$APK" 'classes*.dex' | grep -a -q "Lorg/quant/btapp/ServiceCalc;"; then
-            echo "org.quant.btapp.ServiceCalc found in APK"
+          if unzip -p "$APK" 'classes*.dex' | grep -a -q "Lorg/quant/btapp/KeepAliveService;"; then
+            echo "KeepAliveService class found"
           else
-            echo "org.quant.btapp.ServiceCalc MISSING in APK"
+            echo "KeepAliveService class MISSING"
             exit 1
           fi
+          AAPT=$(find $HOME/.buildozer/android/platform/android-sdk/build-tools -name aapt | sort | tail -1)
+          "$AAPT" dump xmltree "$APK" AndroidManifest.xml | grep -q "org.quant.btapp.KeepAliveService" || { echo "service MISSING in manifest"; exit 1; }
+          echo "service found in manifest"
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
