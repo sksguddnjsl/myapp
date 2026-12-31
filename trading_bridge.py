@@ -600,7 +600,7 @@ def _trim_store(path, code, store, records, used):
     except OSError:
         pass
 
-def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
+def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False, start=None, end=None):
     """delay=신호 후 체결까지 분, slip=진입·청산 1회당 불리한 호가 수(봇의 3초·1.2/0.5틱 대신).
     반환 {"days", "rows": [dict], "skipped": [전략], "errors": {전략: 사유}}"""
     say = progress or (lambda s: None)
@@ -611,6 +611,10 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
     dates = sorted(d for d in data if d >= m.RB_DATA_START)
     if not dates:
         raise ValueError("재현할 날짜가 없습니다: %s" % path)
+    # 분석 구간: 재현은 구간 안의 날짜만 돈다. 전일 이력(_a8_prior_days)은 전체 날짜(dates)를 쓴다.
+    replay = [d for d in dates if (not start or d >= start) and (not end or d <= end)]
+    if not replay:
+        raise ValueError("선택한 구간에 거래일이 없습니다: %s ~ %s" % (start or "처음", end or "끝"))
     docs = lambda d: {"date": d, "points": list(data.get(d, []))}
     keep = m._load_similarity_history, m._a8_prior_days, m.RB_DELAY_SEC, m.RB_ADVERSE_TICKS
     m.RB_DELAY_SEC, m.RB_ADVERSE_TICKS = delay * 60, {"kospi200": slip, "inverse": slip}
@@ -652,9 +656,11 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
     for d in order:
         if d < m.RB_DATA_START:
             chain.update(repr(data[d]).encode())
+    if replay[0] != dates[0]:        # 중간부터 시작하면 앞날 상태가 달라지므로 전체 계산의 저장분과 섞지 않는다
+        chain.update(("start:" + replay[0]).encode())
     try:
-        for i, ds in enumerate(dates):
-            say("매매전략 재현 %d/%d (%s)" % (i + 1, len(dates), ds))
+        for i, ds in enumerate(replay):
+            say("매매전략 재현 %d/%d (%s)" % (i + 1, len(replay), ds))
             chain.update((ds + repr(data[ds]) + repr(_etf_close.get(ds))).encode())
             _day[0] = ds
             stamp = (code, chain.hexdigest())
@@ -668,7 +674,7 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
             day_err = {}
             _sig_day[0] = stamp
             _memo.clear()
-            _say[:] = [say, "매매전략 재현 %d/%d (%s)" % (i + 1, len(dates), ds), 0]
+            _say[:] = [say, "매매전략 재현 %d/%d (%s)" % (i + 1, len(replay), ds), 0]
             out = m._rb_replay_day(ds, (days, mkt, sel))
             if not out:
                 continue
