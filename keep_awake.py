@@ -6,6 +6,9 @@ import threading
 import time
 import traceback
 
+# 포그라운드 서비스 사용 여부. False 면 서비스 호출을 건너뛰고 계산만 한다(진단용).
+USE_FOREGROUND_SERVICE = False
+
 _lock = None
 _fg_count = 0
 _fg_lock = threading.Lock()
@@ -65,6 +68,8 @@ def _monitor(stop, t0):
 def _foreground(start):
     """계산 스레드가 여럿이어도 서비스는 하나만 켜고, 마지막 계산이 끝나면 끈다. 실패해도 계산은 계속한다."""
     global _fg_count, _svc
+    if not USE_FOREGROUND_SERVICE:
+        return
     with _fg_lock:
         _fg_count = max(0, _fg_count + (1 if start else -1))
         n = _fg_count
