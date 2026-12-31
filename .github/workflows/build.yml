@@ -42,8 +42,12 @@ jobs:
           buildozer -v android debug
       - name: Verify ServiceCalc in APK
         run: |
+          if ! grep -q "^services *=" buildozer.spec; then
+            echo "services disabled in buildozer.spec, skip ServiceCalc check"
+            exit 0
+          fi
           APK=$(ls bin/*.apk | head -1)
-          # dex 안의 정확한 클래스 이름(org/quant/btapp/ServiceCalc)을 찾는다. 단순 문자열 일치는 오탐이 될 수 있다.
+          # dex 안의 정확한 클래스 이름(org/quant/btapp/ServiceCalc)을 찾는다.
           if unzip -p "$APK" 'classes*.dex' | grep -a -q "Lorg/quant/btapp/ServiceCalc;"; then
             echo "org.quant.btapp.ServiceCalc found in APK"
           else
