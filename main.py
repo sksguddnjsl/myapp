@@ -2842,6 +2842,8 @@ class BacktestApp(App):
 
     def _clear(self):
         self.res = self.page.table = None
+        if (self.__dict__.get("trade_res") or {}).get("path") not in (None, self.path):
+            self.trade_res = self.trade_full = None          # 다른 파일의 결과는 버린다
         self.copy_btn.disabled = True
         self.days_lb.text = self.data_lb.text = self.warn_lb.text = ""
         self.top.clear_widgets()
@@ -2883,7 +2885,7 @@ class BacktestApp(App):
             except Exception:
                 ds = []
             Clock.schedule_once(lambda dt: self._peeked(p, ds))
-        keep_awake.Thread(target=work, daemon=True).start()
+        threading.Thread(target=work, daemon=True).start()
 
     def _peeked(self, p, ds):
         if p != self.path or not ds:
@@ -3007,7 +3009,7 @@ class BacktestApp(App):
                 Clock.schedule_once(lambda dt: self.set_status("원본을 다시 읽지 못했습니다. 파일을 다시 선택하세요"))
             finally:
                 self._detach()
-        keep_awake.Thread(target=work, daemon=True).start()
+        threading.Thread(target=work, daemon=True).start()
 
     def on_pause(self):
         return True          # 백그라운드로 가도 앱(계산 스레드)을 유지
@@ -3802,10 +3804,21 @@ class BacktestApp(App):
         self.body.add_widget(lb)
         self.body.add_widget(sv)
 
-    def _in_trade(self, s):
-        """전체전략 계산 결과에 있는 전략인지. 전체전략을 실행하기 전에는 모두 보인다."""
+    def _trade_match(self):
+        """전체전략 결과가 지금 메인 결과와 같은 파일·같은 날짜일 때만 돌려준다."""
         tr = self.trade_res
         if not tr or not tr.get("market") or not tr.get("recs"):
+            return None
+        if tr.get("path") not in (None, self.path):
+            return None
+        if self.res and [d["date"] for d in tr["market"]] != list(self.res.get("dates", [])):
+            return None
+        return tr
+
+    def _in_trade(self, s):
+        """전체전략 계산 결과에 있는 전략인지. 전체전략을 실행하기 전에는 모두 보인다."""
+        tr = self._trade_match()
+        if tr is None:
             return True
         d0 = tr["market"][0]["date"]
         recs = tr["recs"].get(d0, {})
@@ -3813,8 +3826,8 @@ class BacktestApp(App):
 
     def _rank_stats(self, s):
         """전략 수익 순위 값. 전체전략 결과에 같은 전략이 있으면 그 값으로 계산해 두 화면의 숫자를 맞춘다."""
-        tr = self.trade_res
-        if tr and tr.get("market") and tr.get("recs"):
+        tr = self._trade_match()
+        if tr:
             common = tr["market"]
             for key in ("M:" + s, s):
                 vals = [tr["recs"].get(d["date"], {}).get(key, {}).get("pnl") for d in common]

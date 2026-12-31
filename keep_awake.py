@@ -66,7 +66,8 @@ def _monitor(stop, t0):
 
 
 def _foreground(start):
-    """계산 스레드가 여럿이어도 서비스는 하나만 켜고, 마지막 계산이 끝나면 끈다. 실패해도 계산은 계속한다."""
+    """계산 스레드가 여럿이어도 서비스는 하나만 켜고, 마지막 계산이 끝나면 끈다. 실패해도 계산은 계속한다.
+    켤 때는 화면 스레드에서 불러야 한다(작업 스레드에서는 앱 클래스를 찾지 못한다)."""
     global _fg_count, _svc
     if not USE_FOREGROUND_SERVICE:
         return
@@ -79,15 +80,18 @@ def _foreground(start):
         from kivy.utils import platform
         if platform != "android":
             return
-        from android import AndroidService
         if start:
-            if _svc is None:
-                _svc = AndroidService("백테스트 계산", "다른 앱을 써도 계속 계산합니다")
-            _svc.start("계산 중")
-            _log("포그라운드 서비스(AndroidService) 시작 요청 완료")
-        else:
-            if _svc is not None:
-                _svc.stop()
+            from jnius import autoclass
+            act = autoclass("org.kivy.android.PythonActivity").mActivity
+            intent = autoclass("android.content.Intent")(act, autoclass("org.quant.btapp.KeepAliveService"))
+            _svc = (act, intent)
+            if autoclass("android.os.Build$VERSION").SDK_INT >= 26:
+                act.startForegroundService(intent)
+            else:
+                act.startService(intent)
+            _log("포그라운드 서비스 시작 요청 완료")
+        elif _svc is not None:
+            _svc[0].stopService(_svc[1])
             _log("포그라운드 서비스 중지")
     except Exception as e:
         _log("포그라운드 서비스 실패: %s" % e)
@@ -116,13 +120,20 @@ class Thread(threading.Thread):
         super().__init__(*args, **kwargs)
         self._wake = _wake_lock()
 
+    def start(self):
+        _foreground(True)               # 화면 스레드에서 켠다
+        try:
+            super().start()
+        except Exception:
+            _foreground(False)
+            raise
+
     def run(self):
         held = False
         t0 = time.time()
         stop = threading.Event()
         threading.Thread(target=_monitor, args=(stop, t0), daemon=True).start()
         _log("계산 시작 절전잠금=%s 중요도=%s" % (self._wake is not None, _importance()))
-        _foreground(True)
         try:
             if self._wake is not None:
                 try:
@@ -132,14 +143,19 @@ class Thread(threading.Thread):
                     traceback.print_exc()           # 권한이 없으면 계산만 한다
             super().run()
         finally:
-            if self._wake is not None:
+            if held:
                 try:
-                    if held:
-                        self._wake.release()
-                    from jnius import detach
-                    detach()
+                    self._wake.release()
                 except Exception:
                     traceback.print_exc()
+            if USE_FOREGROUND_SERVICE:
+                time.sleep(max(0.0, 5 - (time.time() - t0)))   # 서비스가 뜨기도 전에 끄면 앱이 종료될 수 있다
             _foreground(False)
             stop.set()
             _log("계산 끝 %.1f초 중요도=%s" % (time.time() - t0, _importance()))
+            if self._wake is not None:
+                try:
+                    from jnius import detach        # 자바 호출을 모두 끝낸 뒤 마지막에
+                    detach()
+                except Exception:
+                    traceback.print_exc()
