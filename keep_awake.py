@@ -1,12 +1,62 @@
 # -*- coding: utf-8 -*-
 """계산 중에는 화면이 꺼져도 CPU 가 잠들지 않게 하는 Thread (안드로이드 WakeLock).
 buildozer.spec 의 android.permissions 에 WAKE_LOCK 필요. 안드로이드가 아니면 일반 Thread 와 같다."""
+import os
 import threading
+import time
 import traceback
 
 _lock = None
 _fg_count = 0
 _fg_lock = threading.Lock()
+
+
+_log_file = None
+
+
+def _log(msg):
+    """계산 진단 기록. 앱 외부 저장소(Android/data/org.quant.btapp/files/calc_log.txt)에 남긴다."""
+    global _log_file
+    line = "%s %s\n" % (time.strftime("%H:%M:%S"), msg)
+    try:
+        if _log_file is None:
+            from kivy.utils import platform
+            if platform == "android":
+                from jnius import autoclass
+                act = autoclass("org.kivy.android.PythonActivity").mActivity
+                _log_file = os.path.join(act.getExternalFilesDir(None).getAbsolutePath(), "calc_log.txt")
+            else:
+                _log_file = "calc_log.txt"
+        with open(_log_file, "a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        print(line, end="")
+
+
+def _importance():
+    """이 프로세스의 중요도. 100=화면 앞, 125=포그라운드 서비스, 200 이상=백그라운드."""
+    try:
+        from jnius import autoclass
+        act = autoclass("org.kivy.android.PythonActivity").mActivity
+        am = act.getSystemService("activity")
+        procs = am.getRunningAppProcesses()
+        for i in range(procs.size()):
+            p = procs.get(i)
+            if p.pid == os.getpid():
+                return p.importance
+    except Exception:
+        return None
+    return None
+
+
+def _monitor(stop, t0):
+    while not stop.wait(20):
+        _log("경과 %.0f초 중요도=%s" % (time.time() - t0, _importance()))
+    try:
+        from jnius import detach
+        detach()
+    except Exception:
+        pass
 
 
 def _foreground(start):
@@ -56,6 +106,10 @@ class Thread(threading.Thread):
 
     def run(self):
         held = False
+        t0 = time.time()
+        stop = threading.Event()
+        threading.Thread(target=_monitor, args=(stop, t0), daemon=True).start()
+        _log("계산 시작 절전잠금=%s 중요도=%s" % (self._wake is not None, _importance()))
         _foreground(True)
         try:
             if self._wake is not None:
@@ -75,3 +129,5 @@ class Thread(threading.Thread):
                 except Exception:
                     traceback.print_exc()
             _foreground(False)
+            stop.set()
+            _log("계산 끝 %.1f초 중요도=%s" % (time.time() - t0, _importance()))
