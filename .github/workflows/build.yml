@@ -40,6 +40,15 @@ jobs:
           SDK=$HOME/.buildozer/android/platform/android-sdk
           yes | $SDK/tools/bin/sdkmanager --sdk_root=$SDK "build-tools;34.0.0" || true
           buildozer -v android debug
+      - name: Verify ServiceCalc in APK
+        run: |
+          APK=$(ls bin/*.apk | head -1)
+          if unzip -p "$APK" 'classes*.dex' | grep -a -q "ServiceCalc"; then
+            echo "ServiceCalc found in APK"
+          else
+            echo "ServiceCalc MISSING in APK"
+            exit 1
+          fi
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
