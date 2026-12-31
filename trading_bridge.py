@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """실매매 전략의 주문 없는 재현. 통합: live_rules.py + trading_bridge.py"""
 import bisect
+import datetime
 import functools
 import hashlib
 import json
@@ -9,7 +10,7 @@ import os
 import pickle
 import sys
 import types
-import core
+import engine
 import strategies
 
 
@@ -129,20 +130,63 @@ def _load():
     return _mt
 
 _memo, _say = {}, [None, "", 0]      # 하루치 계산 재사용 / [진행 함수, 날짜 표시, 하위 전략 수]
+# 아래 두 저장분은 계산 결과를 바꾸지 않는다. 같은 입력으로 되풀이하던 계산만 건너뛴다.
+_sig, _sig_day = {}, [None]          # 하위 전략 신호 이력 / 지금 계산 중인 날의 지문(코드 + 그날까지의 자료)
+SIG_MAX = 60000                      # 이 개수를 넘으면 비우고 다시 쌓는다(메모리 상한)
+_prep = {}                           # run_all 한 번 동안: 지난 날짜의 전처리 결과(이상 지수 표시, 1분 격자)
 
 def _speed_up(m):
-    """계산 결과는 같고, 매 평가 시각마다 같은 1분 격자를 다시 만들던 것만 재사용한다."""
+    """계산 결과는 같고, 같은 입력으로 되풀이하던 계산만 재사용한다."""
     secs = functools.lru_cache(maxsize=4096)(m._secs)
-    grid, gap, sub = m._a8_grid, m._g_gap_and_grid, m._rb_sub_hist
+    grid, gap, sub, mark = m._a8_grid, m._g_gap_and_grid, m._rb_sub_hist, m._rb_mark_ratio_stale
     key_t = lambda p: secs(p["t"])
+
+    # 신호 계산에서 닿는 이름을 모은다. 봇 코드가 바뀌어 신호가 체결 설정을 읽게 되면 설정마다 따로 계산한다(공유 끔).
+    names, todo = set(), [sub.__code__]
+    while todo:
+        code = todo.pop()
+        todo += [c for c in code.co_consts if isinstance(c, types.CodeType)]
+        for n in code.co_names:
+            f = sub.__globals__.get(n)
+            if n not in names and isinstance(f, types.FunctionType) and f.__globals__ is sub.__globals__:
+                todo.append(f.__code__)
+            names.add(n)
+    per_setting = bool(names & {"FILTER_FLOW_SAME", "_flow_same", "_rb_open", "_rb_close", "_rb_run_changes",
+                                "RB_DELAY_SEC", "RB_ADVERSE_TICKS"})
 
     def key(points, t):
         # 표본은 시각순이고 t 이하만 쓰이므로, 그 구간의 처음·끝 표본이 같으면 결과가 같다
         n = bisect.bisect_right(points, t, key=key_t)
         return (t, n, id(points[0]), id(points[n - 1]), m.A8_GRID_SKIP_STALE) if n else None
 
+    def whole_day(points):
+        """하루 전체 표본이면 표본 객체들로 만든 키. 장중 평가용으로 잘라낸 표본(15:19 이하)은 None."""
+        try:
+            return tuple(map(id, points)) if points and secs(points[-1]["t"]) > 15 * 3600 + 19 * 60 else None
+        except Exception:
+            return None
+
+    def fast_mark(points):
+        k = whole_day(points)
+        if k is None:
+            return mark(points)
+        hit = _prep.get(("mark", k))
+        if hit is None:
+            out = mark(points)
+            hit = _prep["mark", k] = (list(points), None if out is points else out)   # 앞 값은 id 재사용 방지용
+        return points if hit[1] is None else list(hit[1])
+
     def fast_grid(points, upto_sec=None):
-        k = key(points, upto_sec) if points and upto_sec is not None else None
+        if upto_sec is None:                               # 지난 날짜의 β 추정용 격자
+            k = whole_day(points)
+            if k is None:
+                return grid(points)
+            k = ("grid", m.A8_GRID_SKIP_STALE, k)
+            hit = _prep.get(k)
+            if hit is None:
+                hit = _prep[k] = (list(points), grid(points))
+            return hit[1]
+        k = key(points, upto_sec) if points else None
         if k is None:
             return grid(points, upto_sec)
         hit = _memo.get(k)
@@ -162,13 +206,29 @@ def _speed_up(m):
         res.update(hit[1])
         return hit[0]
 
-    def shown_sub(*a, **k):
+    def shown_sub(name, points, tss, *rest, **kw):
         _say[2] += 1
         if _say[0]:
             _say[0]("%s · 신호 %d" % (_say[1], _say[2]))
-        return sub(*a, **k)
+        if _sig_day[0] is None:
+            return sub(name, points, tss, *rest, **kw)
+        # 신호는 그날까지의 표본(_sig_day)과 아래 호출 조건·설정으로만 정해진다. 화면 필터·추격금지 같은 체결 설정은
+        # 신호에 쓰이지 않으므로, 추격금지 ON/OFF 와 필터 비교 6종이 한 번 계산한 신호를 같이 쓴다.
+        k = (_sig_day[0], name, len(points), repr((rest, kw)), m.FILTER_CONS_IDX, m.A8_GRID_SKIP_STALE,
+             tuple(getattr(m, n) for n in getattr(m, "RB_GAP_HOLD_NAMES", ())),
+             getattr(m._load_similarity_history, "__qualname__", ""), datetime.date.today(),
+             (m.FILTER_FLOW_SAME, m.RB_DELAY_SEC, repr(m.RB_ADVERSE_TICKS), _chase[0], _flt[0]) if per_setting else ())
+        hit = _sig.get(k)
+        if hit is not None:
+            return pickle.loads(hit)
+        hist = sub(name, points, tss, *rest, **kw)
+        if len(_sig) >= SIG_MAX:
+            _sig.clear()
+        _sig[k] = pickle.dumps(hist, -1)
+        return hist
 
     m._secs, m._a8_grid, m._g_gap_and_grid, m._rb_sub_hist = secs, fast_grid, fast_gap, shown_sub
+    m._rb_mark_ratio_stale = fast_mark
 
 _closes = {}
 _etf_close = {}          # (v47) {날짜: {"k200", "inv"}} 15:30 단일가 = 15:25 전량청산 체결가
@@ -192,12 +252,12 @@ def load_data(path, progress=None, cache_dir=None):
                         if "t" in p: pts.append(p)
             if pts: days[ds] = pts
     else:
-        raw = core.load_cached(path, cache_dir=cache_dir or os.path.dirname(os.path.abspath(path)), progress=progress)
+        raw = engine.load_cached(path, cache_dir=cache_dir or os.path.dirname(os.path.abspath(path)), progress=progress)
         keys = ("prsn", "frgn", "orgn", "idx", "k200", "inv")
-        for ds, c in getattr(raw, "closes", {}).items():      # 상세분석의 지수 종가(core 과 같은 규칙)
-            if c.get("idx") and ds not in core.SHIFT_NO_CLOSE:
+        for ds, c in getattr(raw, "closes", {}).items():      # 상세분석의 지수 종가(engine 과 같은 규칙)
+            if c.get("idx") and ds not in engine.SHIFT_NO_CLOSE:
                 _closes[ds] = c["idx"]
-            if core.OFFICIAL_CLOSE and c.get("k") and c.get("inv") and ds not in core.SHIFT_NO_CLOSE:
+            if engine.OFFICIAL_CLOSE and c.get("k") and c.get("inv") and ds not in engine.SHIFT_NO_CLOSE:
                 _etf_close[ds] = {"k200": c["k"], "inv": c["inv"]}
         for ds, rows in raw.items():
             days[ds] = [dict(zip(keys, r[1:]), t="%02d:%02d:%02d" % (r[0] // 3600, r[0] // 60 % 60, r[0] % 60))
@@ -208,13 +268,12 @@ _day = [None]            # 지금 재현 중인 날짜
 _chase = [False]         # 추격금지: 지수가 당일 첫 값 +1% 이상이면 KODEX200 신규매수 안 함
 CHASE_BP = 100.0
 
-_flt = [()]              # 화면에서 켠 필터 ("ch", "dir", "vote", "bb")
+_flt = [()]              # 화면에서 켠 필터 ("ch", "dir", "vote")
 _own = [False]           # 조합4개 레그는 _s15_hist 안에서 직접 적용(공통 적용 건너뜀)
 _states = {}
 
 def _screen_filters():
-    return tuple(n for n, on in (("ch", core.FILTER_CH), ("dir", core.FILTER_DIR), ("vote", core.FILTER_VOTE),
-                               ("bb", core.FILTER_BB)) if on)
+    return tuple(n for n, on in (("ch", engine.FILTER_CH), ("dir", engine.FILTER_DIR), ("vote", engine.FILTER_VOTE)) if on)
 
 def _channel_at(m, points, sec):
     """sec 까지 마감된 3분봉의 (채널 방향, 볼린저 방향)."""
@@ -498,21 +557,60 @@ def _file_strategies(m, raw_points, points, tss, halts, prev_idx, prev_s15):
 FILE_NAMES = {"pcf": "개인지수", "s15": "조합4개", "s15a": "1.개외기/수급", "s15b": "2.개반외기/수급", "s15c": "3.개반/수급", "s15d": "조합4개 4.지수/1.0%",
               "s15m": "s15m(혼합 가정)", "amom": "지수/0.2%", "amom_a1": "4.지수/1.0%", "pce": "개반/3구간"}
 
-def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False, start=None, end=None):
+# 날짜별 저장분: (키, 하루 결과) 를 뒤에 이어 붙인다. 하루마다 전체를 다시 쓰지 않으므로 날짜가 늘어도 저장 시간이 일정하다.
+def _read_store(path):
+    """반환 (저장분, 파일의 기록 수). 저장 중에 앱이 꺼져 끝이 깨졌으면 그 부분만 잘라낸다."""
+    store, records = {}, 0
+    try:
+        with open(path, "r+b") as f:
+            while True:
+                pos = f.tell()
+                try:
+                    key, value = pickle.load(f)
+                except Exception:                # 파일 끝 또는 깨진 꼬리
+                    f.truncate(pos)
+                    break
+                store.pop(key, None)             # 같은 날을 다시 계산했으면 뒤의 값
+                store[key] = value
+                records += 1
+    except OSError:
+        pass
+    return store, records
+
+def _append_store(path, key, value):
+    try:
+        with open(path, "ab") as f:
+            f.write(pickle.dumps((key, value), -1))
+    except OSError:
+        pass
+
+def _trim_store(path, code, store, records, used):
+    """예전 코드로 만든 기록(다시 쓸 일 없음)이나 중복이 쌓였을 때만 파일을 새로 쓴다."""
+    keep = [k for k in store if k[0] == code]
+    if len(keep) == len(store) and records <= len(store) + 100 and len(store) <= 1500:
+        return
+    if len(keep) > 1500:
+        newest = set(keep[-1000:]) | used
+        keep = [k for k in keep if k in newest]
+    try:
+        with open(path + ".tmp", "wb") as f:
+            for k in keep:
+                f.write(pickle.dumps((k, store[k]), -1))
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+
+def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
     """delay=신호 후 체결까지 분, slip=진입·청산 1회당 불리한 호가 수(봇의 3초·1.2/0.5틱 대신).
     반환 {"days", "rows": [dict], "skipped": [전략], "errors": {전략: 사유}}"""
     say = progress or (lambda s: None)
     _closes.clear()
     _etf_close.clear()
     m, data = _load(), load_data(path, progress, cache_dir)
-    m.FILTER_FLOW_SAME, m.FILTER_CONS_IDX = core.FILTER_FLOW_SAME, core.FILTER_CONS_IDX      # 화면 설정
+    m.FILTER_FLOW_SAME, m.FILTER_CONS_IDX = engine.FILTER_FLOW_SAME, engine.FILTER_CONS_IDX      # 화면 설정
     dates = sorted(d for d in data if d >= m.RB_DATA_START)
     if not dates:
         raise ValueError("재현할 날짜가 없습니다: %s" % path)
-    # 구간은 재현할 날짜만 줄인다. 전일 이력(_a8_prior_days)은 전체 날짜를 그대로 쓴다.
-    run_dates = [d for d in dates if (not start or d >= start) and (not end or d <= end)]
-    if not run_dates:
-        raise ValueError("선택한 구간에 재현할 날짜가 없습니다")
     docs = lambda d: {"date": d, "points": list(data.get(d, []))}
     keep = m._load_similarity_history, m._a8_prior_days, m.RB_DELAY_SEC, m.RB_ADVERSE_TICKS
     m.RB_DELAY_SEC, m.RB_ADVERSE_TICKS = delay * 60, {"kospi200": slip, "inverse": slip}
@@ -522,45 +620,55 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False, s
     _chase[0] = bool(chase)
     _flt[0], _own[0] = _screen_filters(), False
     _states.clear()
+    _prep.clear()
     days, mkt, sel, errors, used = {}, {}, {}, {}, 0
     prev_s15, order = None, sorted(data)
     extra = [k for k in m.V_VARIANTS if not k.startswith("sw") and k != "cb3"]
-    # 날짜별 결과 저장: 중간에 끊겨도 이어서, 다음 실행은 새 날짜만 계산(코드나 앞 날짜가 바뀌면 다시 계산)
+    # 날짜별 결과 저장: 중간에 끊겨도 이어서, 다음 실행은 새 날짜만 계산(코드나 앞 날짜가 바뀌면 다시 계산).
+    # 파일 이름이 아니라 (코드 지문, 그날까지의 자료 지문)으로 찾으므로 자료 파일 이름이 바뀌어도 다시 계산하지 않는다.
     here = os.path.dirname(os.path.abspath(__file__))
     # pickle 은 읽을 때 코드를 실행할 수 있어 자료 폴더(공용)가 아닌 앱 전용 폴더에만 둔다
-    cache_path = os.path.join(cache_dir or here, os.path.basename(os.path.abspath(path)) + ".d%ds%d%s%s.trading_cache.pkl" % (delay, slip, "c" if chase else "",
-                              "f%d%d" % (core.FILTER_FLOW_SAME, core.FILTER_CONS_IDX) + "".join(_screen_filters())))
+    store_dir = cache_dir or here
+    cache_path = os.path.join(store_dir, "replay.d%ds%d%s%s.trading_cache.pkl" % (delay, slip, "c" if chase else "",
+                              "f%d%d" % (engine.FILTER_FLOW_SAME, engine.FILTER_CONS_IDX) + "".join(_screen_filters())))
     try:
-        with open(cache_path, "rb") as f:
-            cache = pickle.load(f)
-    except Exception:
-        cache = {}
-    chain = hashlib.md5()
+        if not any(n.endswith(".trading_cache.pkl") for n in os.listdir(store_dir)):
+            _sig.clear()                     # 저장분을 지웠으면(초기화) 메모리의 신호도 버리고 처음부터
+    except OSError:
+        pass
+    cache, records = _read_store(cache_path)
+    chain, keys = hashlib.md5(), set()
     for n in ("trading_bridge.py", "main_trading.py", "strategies.py"):
         for fn in (n, n + "c"):              # APK 에는 .py 대신 .pyc 만 들어간다
             try:
                 with open(os.path.join(here, fn), "rb") as f:
-                    chain.update(f.read())
+                    body = f.read()
+                # .pyc 머리의 빌드 시각은 빼야, 코드가 그대로인 앱 재설치 때 전체를 다시 계산하지 않는다
+                chain.update(body[:4] + body[16:] if fn.endswith(".pyc") else body)
                 break
             except OSError:
                 pass
+    code = chain.hexdigest()
     for d in order:
         if d < m.RB_DATA_START:
             chain.update(repr(data[d]).encode())
     try:
-        for i, ds in enumerate(run_dates):
-            say("매매전략 재현 %d/%d (%s)" % (i + 1, len(run_dates), ds))
+        for i, ds in enumerate(dates):
+            say("매매전략 재현 %d/%d (%s)" % (i + 1, len(dates), ds))
             chain.update((ds + repr(data[ds]) + repr(_etf_close.get(ds))).encode())
             _day[0] = ds
-            hit = cache.get(ds)
-            if hit and hit[0] == chain.hexdigest() and not hit[5]:      # 오류난 날은 다시 계산
-                _, days[ds], mkt[ds], cb, prev_s15, err = hit
+            stamp = (code, chain.hexdigest())
+            keys.add(stamp)
+            hit = cache.get(stamp)
+            if hit and not hit[4]:                                       # 오류난 날은 다시 계산
+                days[ds], mkt[ds], cb, prev_s15, err = hit
                 if cb: sel[ds] = cb
                 errors.update(err); used += 1
                 continue
             day_err = {}
+            _sig_day[0] = stamp
             _memo.clear()
-            _say[:] = [say, "매매전략 재현 %d/%d (%s)" % (i + 1, len(run_dates), ds), 0]
+            _say[:] = [say, "매매전략 재현 %d/%d (%s)" % (i + 1, len(dates), ds), 0]
             out = m._rb_replay_day(ds, (days, mkt, sel))
             if not out:
                 continue
@@ -596,16 +704,18 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False, s
             if out.get("cb3sel"):
                 sel[ds] = out["cb3sel"]
             errors.update(day_err)
-            cache[ds] = (chain.hexdigest(), recs, out["mkt"], out.get("cb3sel"), prev_s15, day_err)
-            try:
-                with open(cache_path + ".tmp", "wb") as f:
-                    pickle.dump(cache, f)
-                os.replace(cache_path + ".tmp", cache_path)
-            except OSError:
-                pass
+            value = (recs, out["mkt"], out.get("cb3sel"), prev_s15, day_err)
+            if cache.get(stamp) != value:
+                cache.pop(stamp, None)
+                cache[stamp] = value
+                records += 1
+                _append_store(cache_path, stamp, value)
+        _trim_store(cache_path, code, cache, records, keys)      # 아래 후처리가 값을 바꾸기 전에 정리한다
     finally:
         m._load_similarity_history, m._a8_prior_days, m.RB_DELAY_SEC, m.RB_ADVERSE_TICKS = keep
         _memo.clear()
+        _prep.clear()
+        _sig_day[0] = None
         _say[0] = None
         _day[0] = None
         _chase[0] = False
@@ -642,8 +752,10 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False, s
     want = set(m.ALL_LEDGER_KEYS) | set(m.V_VARIANTS)
     have = {r["key"] for r in rows} | {"similarity_top", "xadd", "swpre"}
     have |= {"similarity"} if "similarity" in have else set()
-    return {"delay": delay, "slip": slip, "days": used, "rows": rows, "skipped": sorted(want - have), "errors": errors,
-            "recs": days, "market": market, "capital": cap, "chase": bool(chase), "px": _minute_px(m, data, days)}
+    result = {"delay": delay, "slip": slip, "days": used, "rows": rows, "skipped": sorted(want - have), "errors": errors,
+              "recs": days, "market": market, "capital": cap, "chase": bool(chase), "px": _minute_px(m, data, days)}
+    _prep.clear()                    # 읽은 표본을 붙잡고 있지 않게 비운다
+    return result
 
 def _minute_px(m, data, days):
     """합의매매 계산용 {날짜: (초, KODEX200, 인버스, 지수, 공식종가)}. 빈 값은 직전 값."""
@@ -669,7 +781,7 @@ def _no_x_data(m, data):
     return out + (["xfpa"] if m.RB_XF_PA["col"] not in have else [])
 
 def _market(data, days):
-    """날짜별 지수 종가·등락·반등율(core 과 같은 식)."""
+    """날짜별 지수 종가·등락·반등율(engine 과 같은 식)."""
     out, prev = [], None
     for ds in sorted(data):
         idx = [p["idx"] for p in data[ds] if p.get("idx")]
@@ -691,16 +803,16 @@ def _capital(m, data, days):
         v = m._rb_ref_notional(points, tss, m._open_shift_sec(ds))
         if v:
             a.append(v)
-    return sum(a) / len(a) if a else float(core.CAPITAL)
+    return sum(a) / len(a) if a else float(engine.CAPITAL)
 
 def detail_res(result, key, name):
-    """선택한 전략 하나를 상세분석 화면이 읽는 core 결과 형식으로 만든다."""
+    """선택한 전략 하나를 상세분석 화면이 읽는 engine 결과 형식으로 만든다."""
     mk, cap = result["market"], result["capital"]
     dates = [d["date"] for d in mk]
     recs = [result["recs"].get(d, {}).get(key) or {} for d in dates]
     vals = [r.get("pnl", 0.0) for r in recs]
     ups = [d["up"] for d in mk]
-    summary = core.summarize(vals, sum(r.get("trades", 0) for r in recs))
+    summary = engine.summarize(vals, sum(r.get("trades", 0) for r in recs))
     summary["ret"] = summary["total"] / cap * 100
     agg = {"L": [0.0, 0.0, 0.0, 0, 0], "I": [0.0, 0.0, 0.0, 0, 0]}      # 전체, 상승, 하락, 거래수, 승
     for up, r in zip(ups, recs):
@@ -728,5 +840,5 @@ def detail_res(result, key, name):
         reb.append({"name": label, "days": len(ix),
                     "avg": {name: sum(vals[i] for i in ix) / len(ix) if ix else 0.0}})
     return {"dates": dates, "daily": daily, "summary": {name: summary}, "capital": {name: cap},
-            "splits": {name: core.split_stats(dates, vals, ups)}, "product": {name: agg},
+            "splits": {name: engine.split_stats(dates, vals, ups)}, "product": {name: agg},
             "months": months, "rebound_buckets": reb}

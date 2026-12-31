@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """레포트·엑셀 저장용 자료 생성. 통합: report_docx.py + report_rank.py + detail_export.py + export_extra.py"""
+import hashlib
 import random
 import zipfile
 from bisect import bisect_left, bisect_right
 from itertools import accumulate, combinations
-from math import e, sqrt
+from math import e, inf, sqrt
 from operator import add, itemgetter, mul, sub
 from statistics import NormalDist, median, pstdev
 from xml.sax.saxutils import escape
@@ -12,7 +13,7 @@ import ranking as strategy_score
 from bisect import bisect_right
 from itertools import combinations
 from statistics import median
-import core
+import engine
 import traceback
 import analysis as op
 import ranking as tr
@@ -1007,7 +1008,18 @@ def scatter_chart(series, xtitle, ytitle):
 
 
 # ------------------------------------------------------------------ 개인반대 필터
+_study = [None, None]      # (자료 지문, 결과)
+
+
 def filter_study(days):
+    """같은 자료면 앞서 계산한 결과를 쓴다(추격금지 ON·OFF 레포트가 같은 분봉으로 같은 검증을 한다)."""
+    stamp = hashlib.md5(repr([(d["date"], d["m0"], d["n"], d["p"], d["idx"], d["k"], d["inv"]) for d in days]).encode()).digest()
+    if _study[0] != stamp:
+        _study[:] = stamp, _filter_study(days)
+    return _study[1]
+
+
+def _filter_study(days):
     """직전 W분 개인 순매수 감소->KODEX200, 증가->인버스. 72개 설정 x 필터 4종 x 3회 확인 여부."""
     n = len(days)
     pre = []
@@ -1020,6 +1032,13 @@ def filter_study(days):
             up[t] = (x[t] > x[t - 30]) - (x[t] < x[t - 30])
             cr[t] = corr(p[t - 30:t + 1], x[t - 30:t + 1]) > 0
         pre.append((p, k, v, up, cr))
+
+    def sells(y_list, slip):
+        """분마다 팔 때 받는 값(slip 호가 불리). 값이 없으면 0, 비교에서 빠지는 값(NaN)은 inf."""
+        out = [y - slip * (1 if y < 2000 else 5) if y else 0.0 for y in y_list]
+        return [q if q == q else inf for q in out]
+
+    low = [[(sells(k, slip), sells(v, slip)) for slip in (0, 1)] for _p, k, v, _u, _c in pre]     # [날][slip][롱/인버스]
 
     def sim(i, j, W, step, stop, fi, fc, confirm, slip=1):
         p, k, v, _u, _c = pre[i]
@@ -1043,9 +1062,11 @@ def filter_study(days):
                 num += 1
             pos = 0
 
+        sell = low[i][slip]
         for t in range(30, 361, step):
             if pos and stop and ent:
-                if any(px(pos, s, True) / ent - 1 <= -stop for s in range(t - step + 1, t + 1)):
+                # 직전 평가 뒤 어느 분이든 손절선에 닿았는가 = 그 구간의 가장 낮은 매도값이 닿았는가
+                if min(sell[pos < 0][t - step + 1:t + 1]) / ent - 1 <= -stop:
                     close(t)
             d = p[t] - p[max(0, t - W)]
             tg = -1 if d > 0 else 1 if d < 0 else 0
@@ -1461,7 +1482,7 @@ def rank_make(path, data, other, px, amount, cond, src_path=None, cache_dir=None
     days = []
     if src_path:
         say("개인반대 필터 검증 (시간이 걸립니다)")
-        days = [d for d in core.build_all(core.load_cached(src_path, cache_dir=cache_dir)) if d["date"] in set(dates)]
+        days = [d for d in engine.build_all(engine.load_cached(src_path, cache_dir=cache_dir)) if d["date"] in set(dates)]
     if len(days) < 5:
         doc.text("분봉 원자료가 없어 계산하지 않았습니다.")
     else:
@@ -1789,13 +1810,12 @@ def _detail_fill(ws, title, text, cell):
 
 # 필터 ON/OFF 비교: (열 이름, 켜는 필터)
 FILTER_CASES = (("모두 OFF", ()), ("1.채널", ("CH",)), ("2.방향일치", ("DIR",)), ("3.동행", ("FLOW_SAME",)),
-                ("4.다수결", ("VOTE",)), ("1~4 모두", ("CH", "DIR", "FLOW_SAME", "VOTE")),
-                ("5.볼린저", ("BB",)))
+                ("4.다수결", ("VOTE",)), ("1~4 모두", ("CH", "DIR", "FLOW_SAME", "VOTE")))
 
 
 def filter_sheets(runs, amount, start=None, end=None):
     """runs = {열 이름: trading_bridge.run_all 결과} -> [(시트 이름, 탭 구분 글)]."""
-    import core
+    import engine
     base = runs[FILTER_CASES[0][0]]
     dates = [d["date"] for d in base["market"] if (not start or d["date"] >= start) and (not end or d["date"] <= end)]
     if not dates:
@@ -1825,7 +1845,7 @@ def filter_sheets(runs, amount, start=None, end=None):
                 "예" if all(a > b for a, b in zip(parts, off[1])) else "아니오")
             cells.append(num(sum(v)))
             detail.append("\t".join([row["name"], label, num(sum(v)), num(sum(v) - off[0]) if off else "-", str(n),
-                                     "%.0f%%" % (100.0 * w / n) if n else "-", num(core.mdd(v)),
+                                     "%.0f%%" % (100.0 * w / n) if n else "-", num(engine.mdd(v)),
                                      num(parts[0]), num(parts[1]), better]))
         summary.append("\t".join([row["name"]] + cells))
     return [("손익", "\n".join(summary)), ("상세", "\n".join(detail))]

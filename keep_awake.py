@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""계산 중에는 화면이 꺼져도 CPU 가 잠들지 않게 하는 Thread (안드로이드 WakeLock).
+"""계산 중에는 화면이 꺼져도 CPU 가 잠들지 않게 하는 Thread (안드로이드 WakeLock + AndroidService).
 buildozer.spec 의 android.permissions 에 WAKE_LOCK 필요. 안드로이드가 아니면 일반 Thread 와 같다."""
 import os
 import threading
@@ -9,18 +9,15 @@ import traceback
 _lock = None
 _fg_count = 0
 _fg_lock = threading.Lock()
-
-
+_svc = None
 _log_file = None
 
 
 def _log(msg):
-    """계산 진단 기록. 앱 외부 저장소(Android/data/org.quant.btapp/files/calc_log.txt)에 남긴다."""
+    """계산 진단 기록. 다운로드 폴더(모든 파일 접근 권한 필요), 없으면 앱 전용 폴더에 남긴다."""
     global _log_file
     line = "%s %s\n" % (time.strftime("%H:%M:%S"), msg)
     if _log_file is None:
-        # 파일 관리자에서 바로 보이도록 다운로드 폴더를 먼저 쓴다(모든 파일 접근 권한 필요).
-        # 권한이 없으면 앱 전용 폴더로 바꾼다.
         _log_file = "/storage/emulated/0/Download/calc_log.txt"
         try:
             with open(_log_file, "a", encoding="utf-8") as f:
@@ -67,7 +64,7 @@ def _monitor(stop, t0):
 
 def _foreground(start):
     """계산 스레드가 여럿이어도 서비스는 하나만 켜고, 마지막 계산이 끝나면 끈다. 실패해도 계산은 계속한다."""
-    global _fg_count
+    global _fg_count, _svc
     with _fg_lock:
         _fg_count = max(0, _fg_count + (1 if start else -1))
         n = _fg_count
@@ -77,14 +74,15 @@ def _foreground(start):
         from kivy.utils import platform
         if platform != "android":
             return
-        from jnius import autoclass
-        act = autoclass("org.kivy.android.PythonActivity").mActivity
-        svc = autoclass("org.quant.btapp.ServiceCalc")     # buildozer.spec 의 services = Calc:... 에 대응
+        from android import AndroidService
         if start:
-            svc.start(act, "")
-            _log("포그라운드 서비스 시작 요청 완료")
+            if _svc is None:
+                _svc = AndroidService("백테스트 계산", "다른 앱을 써도 계속 계산합니다")
+            _svc.start("계산 중")
+            _log("포그라운드 서비스(AndroidService) 시작 요청 완료")
         else:
-            svc.stop(act)
+            if _svc is not None:
+                _svc.stop()
             _log("포그라운드 서비스 중지")
     except Exception as e:
         _log("포그라운드 서비스 실패: %s" % e)
