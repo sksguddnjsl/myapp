@@ -7,7 +7,7 @@ import time
 import traceback
 
 # 포그라운드 서비스 사용 여부. False 면 서비스 호출을 건너뛰고 계산만 한다(진단용).
-USE_FOREGROUND_SERVICE = False
+USE_FOREGROUND_SERVICE = True
 
 _lock = None
 _fg_count = 0
