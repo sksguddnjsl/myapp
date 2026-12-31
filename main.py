@@ -3059,9 +3059,12 @@ class BacktestApp(App):
         return bool(self.trade_full) and sm is not None and sm.current == "trading"
 
     def _range_dates(self):
+        # 달력은 자료 전체 거래일을 쓴다. 전체전략은 구간만 계산하므로 trade_full 은 구간 안 날짜만 가진다.
+        if self.avail_dates:
+            return self.avail_dates
         if self._on_trade_data():
             return [d["date"] for d in self.trade_full["market"]]
-        return self.avail_dates
+        return []
 
     def _shown_range(self):
         if not self.preset:
@@ -3984,6 +3987,7 @@ class BacktestApp(App):
         """[(시트 머리글, [(제목, 글)])], 실패 목록. 화면의 결과는 바꾸지 않는다."""
         amount, combos, sel = cfg["amount"], cfg["combos"], cfg["sel"]
         raw = core.load_cached(cfg["path"], cache_dir=self.user_data_dir, progress=say)
+        self.avail_dates = sorted(raw)          # 달력에서 고를 수 있는 전체 거래일
 
         def dates_of(dates):
             if cfg["preset"]:
