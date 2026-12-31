@@ -1609,7 +1609,7 @@ class BacktestApp(App):
 
         keep_awake.Thread(target=work, daemon=True).start()
 
-    def _compute_trading(self, paths, main_path, delay, slip, chase, say, per=False):
+    def _compute_trading(self, paths, main_path, delay, slip, chase, say, per=False, start=None, end=None):
         """전체전략 계산(작업 스레드용). 반환 (결과, 오류, 사용한 자료)."""
         res, err, used = None, "사용할 자료 파일이 없습니다. 메인화면에서 파일을 선택하세요", None
         try:
@@ -1620,7 +1620,8 @@ class BacktestApp(App):
                         runs = self._auto_chase(path, delay, slip, say)
                     else:
                         runs = {chase: unified.run_all(path, progress=say, delay=delay, slip=slip,
-                                                       cache_dir=self.user_data_dir, chase=chase)}
+                                                       cache_dir=self.user_data_dir, chase=chase,
+                                                       start=start or None, end=end or None)}
                     on = runs[chase]         # 원본은 메인 전략 계산에 다시 쓰므로 복사해서 고친다
                     res = dict(on, recs={d: dict(r) for d, r in on["recs"].items()})
                     for part in ("rows", "night_rows"):
@@ -3115,6 +3116,8 @@ class BacktestApp(App):
         if self.res is not None:
             self.set_status("구간을 바꿨습니다 · 메인화면은 다시 실행하면 반영")
         if self.trade_full:
+            self.set_status("구간을 바꿨습니다 · 전체전략은 실행할 때 구간만 계산하므로 다시 실행하세요")
+        if self.trade_full:
             self._apply_trade_range()
 
     def _apply_trade_range(self):
@@ -4017,7 +4020,8 @@ class BacktestApp(App):
                 traceback.print_exc()
                 fails.append("%s 메인" % tag)
                 parts.append(("메인", "메인 계산 실패: %s: %s" % (type(e).__name__, e)))
-            full, err, used = self._compute_trading(cfg["paths"], cfg["path"], cfg["delay"], cfg["slip"], on, step)
+            full, err, used = self._compute_trading(cfg["paths"], cfg["path"], cfg["delay"], cfg["slip"], on, step,
+                                                    start=start, end=end)
             used_path = used_path or used
             if full:
                 try:
