@@ -2576,8 +2576,9 @@ class BacktestApp(App):
         import analysis as unified
         off, runs = unified.auto_chase(path, delay, slip, cache_dir=self.user_data_dir, progress=say,
                                        start=start, end=end)
-        self.chase_auto = off - CHASE_COMBINED
-        self._save_chase()
+        if not (start or end):              # 추격금지 자동 판정은 전체 자료로 계산했을 때만 갱신
+            self.chase_auto = off - CHASE_COMBINED
+            self._save_chase()
         return runs
 
     def _export_bot(self, runs, delay, slip):
@@ -3391,7 +3392,8 @@ class BacktestApp(App):
             if need & {"1", "2", "1+2", "B-1", "B-2", "B-3"} or not need & set(unified.BOT):
                 need.add("B")
             x = self.exec_opt
-            runs = self._auto_chase(path, x["delay"], x["slip"], prog)
+            ranged = bool(x.get("start_date") or x.get("end_date"))
+            runs = self._auto_chase(path, x["delay"], x["slip"], prog, start=x.get("start_date"), end=x.get("end_date"))
             x["chase_off"] = self._chase_off_names()
             swap = unified.build(path, [k for k in BEST_POOL if k in need], x["delay"], x["slip"], x["chase"],
                                  cache_dir=self.user_data_dir, progress=prog, off=x["chase_off"], runs=runs, opts=self._saved_opts(),
@@ -3401,7 +3403,8 @@ class BacktestApp(App):
                 today = date.today().isoformat()
                 extra.append((today, "매매옵션", "ON · 봇 주문 전략에만 적용(실제 봇은 adopted_options.json 기준)" + ("" if applied else " · 적용된 옵션 없음")))
                 extra += [(today, "매매옵션", "%s: %s [%s]" % (k, option_gate.opt_label(o), s)) for k, (o, s) in sorted(applied.items())]
-            extra.append((date.today().isoformat(), "봇 파일", self._export_bot(runs, x["delay"], x["slip"])))
+            extra.append((date.today().isoformat(), "봇 파일",
+                          "봇 파일 유지 (구간 계산으로는 갱신하지 않음)" if ranged else self._export_bot(runs, x["delay"], x["slip"])))
             prog("계산 중...")
             res = core.run_backtest(raw, opts, override=swap, progress=prog, capital=self.caps, best=self.best, auto=self.auto, auto_pool=(POOL if self.auto else None), auto_main=self.auto_main,
                                       max_entries=live_rules.MAX_ENTRIES, **self.exec_opt)
