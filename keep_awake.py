@@ -82,9 +82,12 @@ def _foreground(start):
         svc = autoclass("org.quant.btapp.ServiceCalc")     # buildozer.spec 의 services = Calc:... 에 대응
         if start:
             svc.start(act, "")
+            _log("포그라운드 서비스 시작 요청 완료")
         else:
             svc.stop(act)
-    except Exception:
+            _log("포그라운드 서비스 중지")
+    except Exception as e:
+        _log("포그라운드 서비스 실패: %s" % e)
         traceback.print_exc()
 
 
