@@ -9,7 +9,7 @@ import os
 import pickle
 import sys
 import types
-import engine
+import core
 import strategies
 
 
@@ -192,12 +192,12 @@ def load_data(path, progress=None, cache_dir=None):
                         if "t" in p: pts.append(p)
             if pts: days[ds] = pts
     else:
-        raw = engine.load_cached(path, cache_dir=cache_dir or os.path.dirname(os.path.abspath(path)), progress=progress)
+        raw = core.load_cached(path, cache_dir=cache_dir or os.path.dirname(os.path.abspath(path)), progress=progress)
         keys = ("prsn", "frgn", "orgn", "idx", "k200", "inv")
-        for ds, c in getattr(raw, "closes", {}).items():      # 상세분석의 지수 종가(engine 과 같은 규칙)
-            if c.get("idx") and ds not in engine.SHIFT_NO_CLOSE:
+        for ds, c in getattr(raw, "closes", {}).items():      # 상세분석의 지수 종가(core 과 같은 규칙)
+            if c.get("idx") and ds not in core.SHIFT_NO_CLOSE:
                 _closes[ds] = c["idx"]
-            if engine.OFFICIAL_CLOSE and c.get("k") and c.get("inv") and ds not in engine.SHIFT_NO_CLOSE:
+            if core.OFFICIAL_CLOSE and c.get("k") and c.get("inv") and ds not in core.SHIFT_NO_CLOSE:
                 _etf_close[ds] = {"k200": c["k"], "inv": c["inv"]}
         for ds, rows in raw.items():
             days[ds] = [dict(zip(keys, r[1:]), t="%02d:%02d:%02d" % (r[0] // 3600, r[0] // 60 % 60, r[0] % 60))
@@ -213,8 +213,8 @@ _own = [False]           # 조합4개 레그는 _s15_hist 안에서 직접 적�
 _states = {}
 
 def _screen_filters():
-    return tuple(n for n, on in (("ch", engine.FILTER_CH), ("dir", engine.FILTER_DIR), ("vote", engine.FILTER_VOTE),
-                               ("bb", engine.FILTER_BB)) if on)
+    return tuple(n for n, on in (("ch", core.FILTER_CH), ("dir", core.FILTER_DIR), ("vote", core.FILTER_VOTE),
+                               ("bb", core.FILTER_BB)) if on)
 
 def _channel_at(m, points, sec):
     """sec 까지 마감된 3분봉의 (채널 방향, 볼린저 방향)."""
@@ -505,7 +505,7 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
     _closes.clear()
     _etf_close.clear()
     m, data = _load(), load_data(path, progress, cache_dir)
-    m.FILTER_FLOW_SAME, m.FILTER_CONS_IDX = engine.FILTER_FLOW_SAME, engine.FILTER_CONS_IDX      # 화면 설정
+    m.FILTER_FLOW_SAME, m.FILTER_CONS_IDX = core.FILTER_FLOW_SAME, core.FILTER_CONS_IDX      # 화면 설정
     dates = sorted(d for d in data if d >= m.RB_DATA_START)
     if not dates:
         raise ValueError("재현할 날짜가 없습니다: %s" % path)
@@ -525,7 +525,7 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False):
     here = os.path.dirname(os.path.abspath(__file__))
     # pickle 은 읽을 때 코드를 실행할 수 있어 자료 폴더(공용)가 아닌 앱 전용 폴더에만 둔다
     cache_path = os.path.join(cache_dir or here, os.path.basename(os.path.abspath(path)) + ".d%ds%d%s%s.trading_cache.pkl" % (delay, slip, "c" if chase else "",
-                              "f%d%d" % (engine.FILTER_FLOW_SAME, engine.FILTER_CONS_IDX) + "".join(_screen_filters())))
+                              "f%d%d" % (core.FILTER_FLOW_SAME, core.FILTER_CONS_IDX) + "".join(_screen_filters())))
     try:
         with open(cache_path, "rb") as f:
             cache = pickle.load(f)
@@ -665,7 +665,7 @@ def _no_x_data(m, data):
     return out + (["xfpa"] if m.RB_XF_PA["col"] not in have else [])
 
 def _market(data, days):
-    """날짜별 지수 종가·등락·반등율(engine 과 같은 식)."""
+    """날짜별 지수 종가·등락·반등율(core 과 같은 식)."""
     out, prev = [], None
     for ds in sorted(data):
         idx = [p["idx"] for p in data[ds] if p.get("idx")]
@@ -687,16 +687,16 @@ def _capital(m, data, days):
         v = m._rb_ref_notional(points, tss, m._open_shift_sec(ds))
         if v:
             a.append(v)
-    return sum(a) / len(a) if a else float(engine.CAPITAL)
+    return sum(a) / len(a) if a else float(core.CAPITAL)
 
 def detail_res(result, key, name):
-    """선택한 전략 하나를 상세분석 화면이 읽는 engine 결과 형식으로 만든다."""
+    """선택한 전략 하나를 상세분석 화면이 읽는 core 결과 형식으로 만든다."""
     mk, cap = result["market"], result["capital"]
     dates = [d["date"] for d in mk]
     recs = [result["recs"].get(d, {}).get(key) or {} for d in dates]
     vals = [r.get("pnl", 0.0) for r in recs]
     ups = [d["up"] for d in mk]
-    summary = engine.summarize(vals, sum(r.get("trades", 0) for r in recs))
+    summary = core.summarize(vals, sum(r.get("trades", 0) for r in recs))
     summary["ret"] = summary["total"] / cap * 100
     agg = {"L": [0.0, 0.0, 0.0, 0, 0], "I": [0.0, 0.0, 0.0, 0, 0]}      # 전체, 상승, 하락, 거래수, 승
     for up, r in zip(ups, recs):
@@ -724,5 +724,5 @@ def detail_res(result, key, name):
         reb.append({"name": label, "days": len(ix),
                     "avg": {name: sum(vals[i] for i in ix) / len(ix) if ix else 0.0}})
     return {"dates": dates, "daily": daily, "summary": {name: summary}, "capital": {name: cap},
-            "splits": {name: engine.split_stats(dates, vals, ups)}, "product": {name: agg},
+            "splits": {name: core.split_stats(dates, vals, ups)}, "product": {name: agg},
             "months": months, "rebound_buckets": reb}

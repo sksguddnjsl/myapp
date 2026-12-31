@@ -2,7 +2,7 @@
 """전략 채점·랭킹·합의 화면. 통합: strategy_score.py + trading_rank.py + rank_pick.py + consensus_pick.py"""
 import json
 import re
-import engine
+import core
 from itertools import combinations
 import os
 import threading
@@ -22,7 +22,7 @@ from bisect import bisect_right
 # 비용 여유의 거래금액은 실제 매매 비중으로 센다.
 # 등급: A 75+ · B 65+ · C 50+ · D 50 미만 · 제외 = 총손익 0 이하
 # ======================================================================
-# 봇 재현 키 -> 메인화면(engine) 이름. 같은 규칙을 두 코드로 계산한 것이다.
+# 봇 재현 키 -> 메인화면(core) 이름. 같은 규칙을 두 코드로 계산한 것이다.
 _BOT = {"s15": "B", "s15a": "B-1", "s15b": "B-2", "s15c": "B-3", "s15d": "B-4", "amom": "A2", "amom_a1": "A1"}
 _NAME = {"개인지수": "pcf", "조합4개": "s15", "1.개외기/수급": "s15a", "2.개반외기/수급": "s15b", "3.개반/수급": "s15c", "조합4개 4.지수/1.0%": "s15d", "지수/0.2%": "amom", "4.지수/1.0%": "amom_a1", "개반/3구간": "pce", "외기.30분/종가": "M:D", "전일손실/50%": "M:1"}
 _LEG_WEIGHT = {"s15": 0.25}          # 4분할 전략의 거래 1건 = 투자금의 1/4
@@ -33,29 +33,29 @@ SAME = {"s15d": "amom_a1", "swhandx": "swx", "swflhx": "swflx", "swpghx": "swpgx
 
 
 def canon(key):
-    """키를 engine 이름으로 통일."""
+    """키를 core 이름으로 통일."""
     return key[2:] if key.startswith("M:") else _BOT.get(key, key)
 
 
 def name_key(name):
     """랭킹 화면의 표시 이름 -> 키 ('메인 B' -> 'M:B', '2.개반외기/수급' -> 's15b', '... 외1' 은 떼고 판단)."""
     name = re.sub(r"( 외\d+)+$", "", name)      # "메인 외기/종가" 는 자르지 않는다
-    return "M:" + engine.key_of(name[3:]) if name.startswith("메인 ") else _NAME.get(name, name)
+    return "M:" + core.key_of(name[3:]) if name.startswith("메인 ") else _NAME.get(name, name)
 
 
 def conflict(a, b):
     """한 조합에 같이 넣으면 안 되는 두 키: 같은 전략, B 와 그 변형·구성 요소, D 계열."""
     x, y = canon(a), canon(b)
-    if x == y or engine._conflict(x, y):
+    if x == y or core._conflict(x, y):
         return True
     a, b = ("s15d" if k == "amom_a1" else k for k in (a, b))      # A1 모멘텀은 조합4개 의 한 레그
-    return a == b or engine._conflict(canon(a), canon(b))
+    return a == b or core._conflict(canon(a), canon(b))
 
 
 def aliases(keys):
     """봇 재현본이 함께 있는 메인 전략 키(순위·점수에서 뺄 것). 실매매와 같은 봇 쪽을 남긴다."""
     have = {_BOT[k] for k in keys if k in _BOT}
-    if not getattr(engine, "B4_A1", False):      # engine 의 B-4 가 전략14 이면 B·B-4 는 봇과 다른 전략
+    if not getattr(core, "B4_A1", False):      # core 의 B-4 가 전략14 이면 B·B-4 는 봇과 다른 전략
         have -= {"B", "B-4"}
     return {k for k in keys if k.startswith("M:") and k[2:] in have}
 
@@ -150,7 +150,7 @@ def score_one(v, ups, turnover, capital, top_total, top_weak, top_third):
     top_weak=전략들의 weak_side 중 최고값,
     top_third=전략들의 weak_third 중 최고값."""
     n, total = len(v), sum(v)
-    dd = -engine.mdd(v)
+    dd = -core.mdd(v)
     profit = 25.0 * _clip(total / top_total) if top_total > 0 else 0.0
     risk = 15.0 * _clip((0.11 - dd / capital) / 0.09) + (10.0 * _clip(total / dd / 10.0) if dd > 0 else (10.0 if total > 0 else 0.0))
     balance = 15.0 * _clip(weak_side(v, ups) / top_weak) if top_weak > 0 else 0.0
@@ -700,7 +700,7 @@ def make_html(a, data, k, top, cond):
         v, key = s[m], a["keys"].get(base(m), "")
         try:
             import analysis as trading_opt
-            desc = "메인화면(engine.py) 전략" if key.startswith("M:") else trading_opt.describe(key)
+            desc = "메인화면(core.py) 전략" if key.startswith("M:") else trading_opt.describe(key)
             setting = trading_opt.settings(key)
         except Exception as e:
             traceback.print_exc()
@@ -860,7 +860,7 @@ def pick_build(app, ui):
 # 직전 구간 랭킹으로 고른 전략을 다음 구간에 적용한다(사후 선택 없음).
 # ======================================================================
 PARTIAL = 1.0 / 3.0
-FEE = 0.000037       # 편도 0.0037% (engine.py 와 같음)
+FEE = 0.000037       # 편도 0.0037% (core.py 와 같음)
 CHASE = 0.01         # 추격금지: 당일 첫 지수 대비 +1%
 MAX_BUYS = 2         # 하루 신규 진입 한도 (live_rules.MAX_ENTRIES 와 같음)
 

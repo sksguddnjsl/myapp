@@ -8,7 +8,7 @@ import sys
 # 원본: strategy_amom.py
 # A 모멘텀 전환 전략 순수 함수 (main_trading.py 실매매 엔진이 사용).
 # 
-# engine.sim_A(백테스트)와 같은 규칙:
+# core.sim_A(백테스트)와 같은 규칙:
 #   기준가 base = T0 이후 첫 체크 분의 KODEX200
 #   체크 분마다  mom = (K200 / base - 1) * 100
 #     mom < 0        -> 목표 -1 (인버스)
@@ -30,7 +30,7 @@ def hhmm_to_min(s) -> int:
 
 
 def check_minutes(first_min: int, t0: str, interval: int) -> list:
-    """체크 분(09:00 기준) 목록. 첫 체크 = max(T0, 첫 표본 분), 이후 interval 분 간격. (engine: c0 = max(0, t0 - m0))"""
+    """체크 분(09:00 기준) 목록. 첫 체크 = max(T0, 첫 표본 분), 이후 interval 분 간격. (core: c0 = max(0, t0 - m0))"""
     iv = max(int(interval), 1)
     start = int(first_min) + max(0, hhmm_to_min(t0) - int(first_min))
     return list(range(start, LAST_MIN, iv))

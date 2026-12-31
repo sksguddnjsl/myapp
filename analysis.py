@@ -5,10 +5,10 @@ import json
 import os
 import trading_bridge as tb
 import trading_bridge as live_rules
-from engine import mdd
+from core import mdd
 import threading
 import traceback
-import engine
+import core
 import ranking as strategy_score
 import trading_bridge
 
@@ -107,7 +107,7 @@ def option_text(opt):
                      for (name, _), v in zip(GRID, opt))
 
 def view(result, key, name, amount, opt):
-    """(engine 형식 결과, 날짜별 거래) - 옵션 적용 후 매매금액(amount 원)으로 환산."""
+    """(core 형식 결과, 날짜별 거래) - 옵션 적용 후 매매금액(amount 원)으로 환산."""
     base, k = result["capital"], amount / result["capital"]
     recs, trades = {}, []
     for d in result["market"]:
@@ -472,7 +472,7 @@ def export_adopted(on, off, saved=None, frozen=None, manual=None, path=None, for
     """봇이 읽는 채택 파일 저장(추격금지 ON/OFF 재현, 지연 1분·1틱 기준). 반환 (저장 여부, 안내, 내용).
     saved·frozen·manual 이 None 이면 기존 파일 값을 잇는다. force=True 면 더 짧거나 오래된 자료도 저장."""
     path = path or ADOPTED_FILE
-    if not (engine.FILTER_FLOW_SAME and engine.FILTER_CONS_IDX):
+    if not (core.FILTER_FLOW_SAME and core.FILTER_CONS_IDX):
         return False, "화면 필터가 봇 기본값과 달라 저장하지 않았습니다", None
     if len(off["market"]) < MIN_DAYS:
         return False, "거래일 %d일 미만이라 저장하지 않았습니다" % MIN_DAYS, None
@@ -564,7 +564,7 @@ def sheets(on_data, off_data, amount):
 
 # ======================================================================
 # 원본: unified.py
-# 메인화면 장중 전략을 실매매(봇) 재현값으로 통합한다. engine.run_backtest(override=...) 입력을 만든다.
+# 메인화면 장중 전략을 실매매(봇) 재현값으로 통합한다. core.run_backtest(override=...) 입력을 만든다.
 # ======================================================================
 LOCK = threading.Lock()          # trading_bridge.run_all 은 봇 모듈 값을 바꾸므로 한 번에 하나만
 BOT = {"B": "s15", "B-1": "s15a", "B-2": "s15b", "B-3": "s15c", "B-4": "s15d", "A1": "amom_a1", "A2": "amom", "pce": "pce"}
@@ -573,12 +573,12 @@ W = 0.5                          # 전일 조합4개 손실일의 지수/0.2% �
 
 
 FILTER_NAMES = ("FILTER_FLOW_SAME", "FILTER_CONS_IDX", "FILTER_CH", "FILTER_DIR", "FILTER_VOTE", "FILTER_BB")
-BY_KEY = {}                      # {봇 전략키: 필터 6개 (bool)}. 없는 전략은 engine 의 공통값을 따른다
+BY_KEY = {}                      # {봇 전략키: 필터 6개 (bool)}. 없는 전략은 core 의 공통값을 따른다
 LEGS = ("s15a", "s15b", "s15c", "s15d")
 
 
 def common_filters():
-    return tuple(bool(getattr(engine, n)) for n in FILTER_NAMES)
+    return tuple(bool(getattr(core, n)) for n in FILTER_NAMES)
 
 
 def filters_of(key):
@@ -587,7 +587,7 @@ def filters_of(key):
 
 def _set_filters(flags):
     for n, v in zip(FILTER_NAMES, flags):
-        setattr(engine, n, v)
+        setattr(core, n, v)
 
 
 def _remix_legs(res):
@@ -647,12 +647,12 @@ def auto_chase(path, delay, slip, cache_dir=None, progress=None):
                           delay=delay, slip=slip, cache_dir=cache_dir, chase=flag) for flag in (True, False)}
     keys = {k for r in runs[True]["recs"].values() for k in r} - {"s15"} - set(engine_variants())      # 조합4개 는 하위 전략을 따른다
     off = {k for k in keys if not (chase(runs[True], runs[False], k) or {}).get("ok")}
-    try:                                    # 종가 매수 규칙은 봇 재현이 없어 engine 으로 비교
-        raw = engine.load_cached(path, cache_dir=cache_dir, progress=say)
-        res = {flag: engine.run_backtest(raw, ["규칙1", "규칙2"], delay=delay, slip=slip, chase=flag) for flag in (True, False)}
+    try:                                    # 종가 매수 규칙은 봇 재현이 없어 core 으로 비교
+        raw = core.load_cached(path, cache_dir=cache_dir, progress=say)
+        res = {flag: core.run_backtest(raw, ["규칙1", "규칙2"], delay=delay, slip=slip, chase=flag) for flag in (True, False)}
         for name in ("규칙1", "규칙2"):
             v = {flag: {d["date"]: d["vals"][name] for d in res[flag]["daily"]} for flag in res}
-            if not passes(*([v[f].get(d, 0.0) for d in res[True]["dates"]] for f in (True, False)), engine.CAPITAL * MIN_GAIN):
+            if not passes(*([v[f].get(d, 0.0) for d in res[True]["dates"]] for f in (True, False)), core.CAPITAL * MIN_GAIN):
                 off.add("M:" + name)
     except Exception:
         traceback.print_exc()
@@ -678,7 +678,7 @@ def build(path, want, delay, slip, chase, cache_dir=None, progress=None, off=(),
         r = get(flag)
         if key in r["errors"] or "s15/amom" in r["errors"] and key != "pce":
             raise ValueError("봇 재현 실패(%s): %s" % (key, r["errors"].get(key) or r["errors"]["s15/amom"]))
-        k = engine.CAPITAL / r["capital"]
+        k = core.CAPITAL / r["capital"]
         out = {"pnl": {}, "tr": {}, "turn": {}}
         opt, src = chosen(r, key)
         if used is not None and (opt != DEFAULT or "탈락" in src):

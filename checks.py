@@ -200,7 +200,7 @@ if CMD == "orders":   # 원본: test_orders.py
     sys.exit(1 if fails else 0)
 
 elif CMD == "verify":   # 원본: verify_new.py
-    """engine.py(신규)가 기준값을 재현하는지 확인. engine.py, strategy15.py, strategy_amom.py, 통합_일별자료.xlsx와 같은 폴더에서 실행.
+    """core.py(신규)가 기준값을 재현하는지 확인. core.py, strategy15.py, strategy_amom.py, 통합_일별자료.xlsx와 같은 폴더에서 실행.
 v48: 기본 지연·슬리피지가 1·1 로 바뀌어 종전 기준값 점검은 0·0 을 명시. 독립 구현 대조 추가.
 (2026-12-22): 자료가 매일 늘어나도 점검이 건너뛰지 않게 58일 점검을 end_date=12-18 로 고정. 구간 선택 일치·B 분해·D2/B-n 회귀 점검 추가, 자료 점검 결과 출력.
 v47 (2026-12-23): 종전 기준값은 종전 체결 규칙(rules(False))으로 점검, 새 규칙 회귀값(REG47) 추가.
@@ -210,13 +210,13 @@ v45 (2026-12-19): 공식 시가(D 매도가, 48일)·공식 종가(57일, 개장
  - pce 는 별도로 표시한다: 엔진 JSON(run_report_all.py) 기준과 8일이 달라 합계가 크게 다르다(아래 PCE_NOTE). 종료 코드: 0=모두 일치, 1=핵심 불일치, 2=pce 만 불일치."""
     import os, sys
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import engine
+    import core
 
-    engine.D_BOTH_ONLY = False    # D 기준값은 종전 매수 조건의 값
-    engine.B4_A1 = False      # 아래 기준값은 B-4 = 전략14 구성으로 만든 값
-    engine.D_BY_BUY = False    # 기준값은 D 계열 손익을 매도일에 적던 때의 값
+    core.D_BOTH_ONLY = False    # D 기준값은 종전 매수 조건의 값
+    core.B4_A1 = False      # 아래 기준값은 B-4 = 전략14 구성으로 만든 값
+    core.D_BY_BUY = False    # 기준값은 D 계열 손익을 매도일에 적던 때의 값
     path = sys.argv[1] if len(sys.argv) > 1 else "통합_일별자료.xlsx"
-    raw = engine.load_cached(path, cache_dir=os.path.dirname(os.path.abspath(path)), progress=print)
+    raw = core.load_cached(path, cache_dir=os.path.dirname(os.path.abspath(path)), progress=print)
     OPT = ["B", "1", "2", "1+2", "A1", "A2", "D", "규칙1", "규칙2", "pce"]
     TOL = 2
 
@@ -235,7 +235,7 @@ v45 (2026-12-19): 공식 시가(D 매도가, 48일)·공식 종가(57일, 개장
     }
     # pce 기준: run_report_all.py 엔진의 pce 일손익을 100만원 환산한 합(v44·v45 같음)
     REF_PCE = {"2026-12-09": 191067, "2026-12-14": 197743, "2026-12-18": 179392}
-    PCE_NOTE = ("pce: engine.py 의 sim_pce 는 8일(10-12, 10-14, 10-20, 11-18, 11-19, 11-26, 12-07, 12-09)에서 기준과 달라 "
+    PCE_NOTE = ("pce: core.py 의 sim_pce 는 8일(10-12, 10-14, 10-20, 11-18, 11-19, 11-26, 12-07, 12-09)에서 기준과 달라 "
                 "합계가 약 -66,000원(-35%) 낮다. 3주 환산 방식 차이(약 -0.2%)로는 설명되지 않는다. 원인 조사 전까지 pce 값은 기준으로 쓰지 않는다.")
 
 
@@ -244,7 +244,7 @@ v45 (2026-12-19): 공식 시가(D 매도가, 48일)·공식 종가(57일, 개장
         print("\n#####", title, "#####")
         ends = sorted(set(REF) | set(ref_pce or {}))
         for end in ends:
-            res = engine.run_backtest(raw, OPT, end_date=end, delay=0, slip=0)
+            res = core.run_backtest(raw, OPT, end_date=end, delay=0, slip=0)
             print("\n== %s까지 %d거래일 ==" % (end, res["n"]))
             for s, want in REF.get(end, {}).items():
                 v = round(res["summary"][s]["total"])
@@ -260,16 +260,16 @@ v45 (2026-12-19): 공식 시가(D 매도가, 48일)·공식 종가(57일, 개장
 
 
     def rules(v47):
-        engine.HALT_FILL, engine.CLOSE_SLIP, engine.A_LAST_CLOCK = (True, False, 919) if v47 else (False, True, None)
+        core.HALT_FILL, core.CLOSE_SLIP, core.A_LAST_CLOCK = (True, False, 919) if v47 else (False, True, None)
 
 
     rules(False)      # 아래 v44~v46 기준값은 종전 체결 규칙으로 만든 값
-    engine.OFFICIAL_CLOSE = False
+    core.OFFICIAL_CLOSE = False
     c1, p1 = check("구 기준(격자 값만) - v44 기준값 재현", REF_OLD, {k: v for k, v in REF_PCE.items() if k != "2026-12-18"})
     print("\n구 기준 핵심:", "모두 일치" if c1 else "불일치 있음")
 
-    engine.OFFICIAL_CLOSE = True
-    print("\n공식 종가 %d일 · 공식 시가 %d일 (개장 순연일 %s 는 ETF·지수 종가를 격자 값으로)" % (sum(1 for k in getattr(raw, "closes", {}) if k not in engine.SHIFT_NO_CLOSE), len(getattr(raw, "opens", {})), ", ".join(engine.SHIFT_NO_CLOSE)))
+    core.OFFICIAL_CLOSE = True
+    print("\n공식 종가 %d일 · 공식 시가 %d일 (개장 순연일 %s 는 ETF·지수 종가를 격자 값으로)" % (sum(1 for k in getattr(raw, "closes", {}) if k not in core.SHIFT_NO_CLOSE), len(getattr(raw, "opens", {})), ", ".join(core.SHIFT_NO_CLOSE)))
     c2, p2 = check("신 기준(일별종가 시트, v45) - 51·54·57·58일", REF_NEW, REF_PCE)
     print("\n신 기준 핵심:", "모두 일치" if c2 else "불일치 있음")
 
@@ -277,7 +277,7 @@ v45 (2026-12-19): 공식 시가(D 매도가, 48일)·공식 종가(57일, 개장
     # 자료가 늘어나도 항상 돌도록 12-18 까지로 고정한다.
     END = "2026-12-18"
     REG47 = {'B': 336590, 'B-1': 412751, 'B-2': 356015, 'B-3': 320411, 'B-4': 257184, '1': 345940, '2': 386919, '1+2': 332784, 'A1': 419139, 'A2': 167365}
-    r58 = engine.run_backtest(raw, OPT, end_date=END, delay=0, slip=0)
+    r58 = core.run_backtest(raw, OPT, end_date=END, delay=0, slip=0)
     c3 = True
 
 
@@ -295,32 +295,32 @@ v45 (2026-12-19): 공식 시가(D 매도가, 48일)·공식 종가(57일, 개장
     same("규칙1 건수", r58["summary"]["규칙1"]["trades"], 22)
     same("규칙2 건수", r58["summary"]["규칙2"]["trades"], 30)
 
-    # 아래 6개는 수정 전 engine.py 가 낸 값(독립 검증 아님). 값이 바뀌면 알아채기 위한 회귀 점검.
+    # 아래 6개는 수정 전 core.py 가 낸 값(독립 검증 아님). 값이 바뀌면 알아채기 위한 회귀 점검.
     REG = {"B-1": 537631, "B-2": 528423, "B-3": 328610, "B-4": 383127, "D2": 264559, "D2x1": 364077}
-    rr = engine.run_backtest(raw, ["B"] + list(REG), end_date=END, delay=0, slip=0)
+    rr = core.run_backtest(raw, ["B"] + list(REG), end_date=END, delay=0, slip=0)
     for k, want in REG.items():
         same(k, round(rr["summary"][k]["total"]), want, TOL)
     same("B=평균", round(sum(rr["summary"]["B-%d" % i]["total"] for i in range(1, 5)) / 4), round(rr["summary"]["B"]["total"]), 1)
 
     # 시작일을 지정해도 같은 날짜의 값은 전체 실행과 같아야 한다(D 이력, ① 첫날의 전일 손익).
     RNG = ["B", "1", "2", "1+2", "A1", "A2", "D", "D2", "D2x1", "규칙1", "규칙2"]
-    full = engine.run_backtest(raw, RNG, end_date=END, delay=0, slip=0)
+    full = core.run_backtest(raw, RNG, end_date=END, delay=0, slip=0)
     days = full["dates"]
     loss_next = [days[i + 1] for i in range(len(days) - 1) if full["daily"][i]["vals"]["B"] < 0]
     starts = sorted(set(["2026-11-04"] + loss_next[:6]))
     ref = {d["date"]: d["vals"] for d in full["daily"]}
     bad = []
     for st in starts:
-        part = engine.run_backtest(raw, RNG, start_date=st, end_date=END, delay=0, slip=0)
+        part = core.run_backtest(raw, RNG, start_date=st, end_date=END, delay=0, slip=0)
         bad += [(st, d["date"], s) for d in part["daily"] for s in RNG if abs(d["vals"][s] - ref[d["date"]][s]) > 0.5]
     same("구간 불일치", len(bad), 0)
     if bad:
         print("  예:", bad[:5])
 
-    # (v47) 실매매 체결 규칙. 아래 값은 수정한 engine.py 가 낸 값(독립 검증 아님, 값 변화 감지용)
+    # (v47) 실매매 체결 규칙. 아래 값은 수정한 core.py 가 낸 값(독립 검증 아님, 값 변화 감지용)
     rules(True)
     print("\n##### v47 체결 규칙 · 12-18 고정 · 지연 1분 1틱 #####")
-    rn = engine.run_backtest(raw, list(REG47), end_date=END, delay=1, slip=1)
+    rn = core.run_backtest(raw, list(REG47), end_date=END, delay=1, slip=1)
     for k, want in REG47.items():
         same(k, round(rn["summary"][k]["total"]), want, TOL)
 
@@ -355,23 +355,23 @@ v45 (2026-12-19): 공식 시가(D 매도가, 48일)·공식 종가(57일, 개장
         return cap - 1
 
 
-    engine.SLIP_TICKS = 0
-    engine.CLOSE_SLIP = False
+    core.SLIP_TICKS = 0
+    core.CLOSE_SLIP = False
     legs = {"3'": "s15a", "7": "s15b", "8": "s15c"}       # s15d = A1 (아래 A1 대조가 담당)
     diff, ndays = {}, 0
-    for d in engine.build_all(raw):
+    for d in core.build_all(raw):
         day = dict(d, halts=[], k_close=None, inv_close=None, _cache=None)
         ndays += 1
         g = {"p": day["p"], "f": day["f"], "o": day["o"], "x": day["idx"]}
         for name, leg in legs.items():
-            a = engine.sim_sub(day, name, fee=strategy15.COST)[0]
+            a = core.sim_sub(day, name, fee=strategy15.COST)[0]
             b = strategy15._simulate_leg(leg, g, day["k"], day["inv"])
             if abs(a - b) > 1e-9:
                 diff.setdefault(strategy15.LEG_SPECS[leg]["label"], []).append(day["date"])
         for name, p, kw in (("A2", strategy_amom.A2_PARAMS, {}),
                             ("A1", strategy_amom.A1_PARAMS, dict(interval=30, kpct=1.0, filt=False))):
-            a = engine.sim_A(day, **kw)[0] / engine.CAPITAL
-            if abs(a - amom_indep(day, p, engine.FEE)) > 1e-9:
+            a = core.sim_A(day, **kw)[0] / core.CAPITAL
+            if abs(a - amom_indep(day, p, core.FEE)) > 1e-9:
                 diff.setdefault(name, []).append(day["date"])
     print("\n##### 독립 구현 대조 (%d일) #####" % ndays)
     for name in ("1.개외기/수급", "2.개반외기/수급", "3.개반/수급", "A1", "A2"):
@@ -380,17 +380,17 @@ v45 (2026-12-19): 공식 시가(D 매도가, 48일)·공식 종가(57일, 개장
     c3 &= not diff
 
     # 위 기준값은 전략14 구성. 현재(A1) 구성은 기준값이 없어 내부 일치만 점검한다.
-    engine.B4_A1 = True
+    core.B4_A1 = True
     rules(True)
-    cur = engine.run_backtest(raw, ["B", "B-1", "B-2", "B-3", "B-4", "A1", "1", "2", "1+2"], end_date=END, delay=1, slip=1)
+    cur = core.run_backtest(raw, ["B", "B-1", "B-2", "B-3", "B-4", "A1", "1", "2", "1+2"], end_date=END, delay=1, slip=1)
     print("\n##### 현재 구성(B-4 = A1) 내부 일치 #####")
     same("B=평균", round(sum(cur["summary"]["B-%d" % i]["total"] for i in range(1, 5)) / 4), round(cur["summary"]["B"]["total"]), 1)
     same("B-4=A1", round(cur["summary"]["B-4"]["total"]), round(cur["summary"]["A1"]["total"]), TOL)
     for k in ("B", "1", "2", "1+2"):
         print("%-5s %s (참고값)" % (k, "{:,}".format(round(cur["summary"][k]["total"]))))
 
-    res = engine.run_backtest(raw, OPT + ["최적"], best=["2", "A1"])
-    print("\n" + engine.report(res))
+    res = core.run_backtest(raw, OPT + ["최적"], best=["2", "A1"])
+    print("\n" + core.report(res))
     print("\n자료 점검(알림이며 실패 아님): %s" % ("이상 없음" if not res["warnings"] else "%d건" % len(res["warnings"])))
     if not (p1 and p2):
         print("\n※", PCE_NOTE)
@@ -402,29 +402,29 @@ elif CMD == "stress":   # 원본: stress.py
       python stress.py 통합_일별자료.xlsx --all    (봇 재현 전략까지, 조합마다 전체 재계산이라 느림)
 결과는 화면과 stress_result.csv 에 남는다. 각 칸 = 총손익 / MDD (100만원 기준)."""
     import csv, os, sys
-    import engine; import trading_bridge as live_rules
+    import core; import trading_bridge as live_rules
 
     DELAYS, SLIPS = (1, 2, 3), (1, 2, 3)
     MAIN = ["B", "B-1", "B-2", "B-3", "B-4", "1", "2", "1+2", "A1", "A2", "D", "D2", "D2x1", "규칙1", "규칙2"]
 
 
     def main(path, use_all=False):
-        raw = engine.load_cached(path, cache_dir=os.path.dirname(os.path.abspath(path)), progress=print)
+        raw = core.load_cached(path, cache_dir=os.path.dirname(os.path.abspath(path)), progress=print)
         cells = {}
         for d in DELAYS:
             for s in SLIPS:
                 print("지연 %d분 · %d틱 계산 중" % (d, s))
-                res = engine.run_backtest(raw, MAIN, delay=d, slip=s, max_entries=live_rules.MAX_ENTRIES)
+                res = core.run_backtest(raw, MAIN, delay=d, slip=s, max_entries=live_rules.MAX_ENTRIES)
                 for k in MAIN:
                     m = res["summary"][k]
                     cells.setdefault("메인 " + k, {})[d, s] = (m["total"], m["mdd"])
                 if use_all:
                     import trading_bridge as trading_bridge
                     bot = trading_bridge.run_all(path, progress=None, delay=d, slip=s)
-                    scale = engine.CAPITAL / bot["capital"]
+                    scale = core.CAPITAL / bot["capital"]
                     for r in bot["rows"]:
                         v = [(bot["recs"].get(x["date"], {}).get(r["key"]) or {}).get("pnl", 0.0) * scale for x in bot["market"]]
-                        cells.setdefault(r["name"], {})[d, s] = (sum(v), engine.mdd(v))
+                        cells.setdefault(r["name"], {})[d, s] = (sum(v), core.mdd(v))
         grid = [(d, s) for d in DELAYS for s in SLIPS]
         head = ["전략"] + ["%d분%d틱" % g for g in grid] + ["9개 중 흑자"]
         rows = []

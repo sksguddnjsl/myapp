@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""엑셀 백테스트 앱 (Kivy). 계산은 engine.py, 여기는 화면만 담당."""
+"""엑셀 백테스트 앱 (Kivy). 계산은 core.py, 여기는 화면만 담당."""
 import json
 import os
 import re
@@ -7,14 +7,14 @@ import sys
 
 
 def _find_here():
-    """Pydroid3는 exec()로 실행해 __file__ 이 없다. engine.py가 있는 폴더를 찾아 경로에 추가한다."""
+    """Pydroid3는 exec()로 실행해 __file__ 이 없다. core.py가 있는 폴더를 찾아 경로에 추가한다."""
     try:
         return os.path.dirname(os.path.abspath(__file__))
     except NameError:
         pass
     cands = [os.getcwd()] + list(sys.path)
     for c in cands:
-        if c and os.path.exists(os.path.join(c, "engine.py")):
+        if c and os.path.exists(os.path.join(c, "core.py")):
             return c
     for root in ("/storage/emulated/0", "/sdcard", os.path.expanduser("~")):
         base = root.rstrip("/").count("/")
@@ -22,7 +22,7 @@ def _find_here():
             if dp.count("/") - base > 4:
                 dn[:] = []
                 continue
-            if "engine.py" in fn:
+            if "core.py" in fn:
                 return dp
     return os.getcwd()
 
@@ -57,7 +57,7 @@ from kivy.uix.stencilview import StencilView
 from kivy.uix.textinput import TextInput
 from kivy.utils import escape_markup, platform
 
-import engine
+import core
 import analysis as unified
 import trading_bridge as live_rules
 import ranking as strategy_score
@@ -74,15 +74,15 @@ if platform not in ("android", "ios"):
 
 OPTIONS = ["B", "B-1", "B-2", "B-3", "A1", "A2", "D", "규칙1", "규칙2", "1", "pce", "최적", "최적1", "최적2"]
 BEST_POOL = ["B", "B-1", "B-2", "B-3", "1", "A1", "A2", "D", "pce"]      # 최적을 이룰 수 있는 전략
-POOL = [k for k in engine.AUTO_POOL if k in BEST_POOL]          # 자동 탐색 후보
+POOL = [k for k in core.AUTO_POOL if k in BEST_POOL]          # 자동 탐색 후보
 MAIN_ROWS = ("1", "D")          # 전체전략에 따로 넣는 메인 전략(나머지는 봇 항목과 같음)
 NIGHT = ("D2", "D2x1", "규칙1", "규칙2")          # 외기.30분/종가(D)의 상세분석 옵션 값(목록에는 없음)
 DEFAULT_ON = ("B", "B-1", "B-2", "B-3", "A1", "A2", "D", "규칙1", "규칙2")      # 처음부터 켜 두는 전략
-SLOT_NAMES = ("최적",) + engine.SLOTS
+SLOT_NAMES = ("최적",) + core.SLOTS
 # 랭킹(전체전략) 키 -> 같은 규칙의 메인화면 칩
 MAIN_EQ = {"s15": "B", "s15a": "B-1", "s15b": "B-2", "s15c": "B-3", "s15d": "A1", "amom": "A2", "amom_a1": "A1"}
 EXTRA_COLORS = ((1.0, 0.55, 0.2, 1), (0.6, 1.0, 0.8, 1), (0.85, 0.7, 1.0, 1), (1.0, 0.9, 0.6, 1), (0.6, 0.85, 1.0, 1))
-L = engine.label          # 화면 표시 이름
+L = core.label          # 화면 표시 이름
 STRAT_DESC = {
     "최적1": "'수동 구성'에서 최적1로 고른 전략들의 균등 평균(100만원 기준).",
     "최적2": "'수동 구성'에서 최적2로 고른 전략들의 균등 평균(100만원 기준).",
@@ -252,7 +252,7 @@ def tab_updown(res):
 
 
 def tab_halves(res):
-    keys = engine.PARTS + engine.CELL_KEYS
+    keys = core.PARTS + core.CELL_KEYS
     heads = ["전략"] + list(keys) + ["6칸"]
     rows = []
     for s in res["order"]:
@@ -738,10 +738,10 @@ def detail_sections(res, s):
 
     sp_ = res["splits"][s]
     rows = [[k, sp_[k]["days"], won(sp_[k]["sum"]), won(sp_[k]["avg"]), "%.0f%%" % sp_[k]["win"]]
-            for k in engine.SPLIT_KEYS]
+            for k in core.SPLIT_KEYS]
     n = len(daily)
     spans = " / ".join("%s %s~%s" % (name, daily[n * i // 3]["date"][5:], daily[n * (i + 1) // 3 - 1]["date"][5:])
-                       for i, name in enumerate(engine.PARTS) if n * (i + 1) // 3 > n * i // 3)
+                       for i, name in enumerate(core.PARTS) if n * (i + 1) // 3 > n * i // 3)
     out.append(("구간별 손익", "상승·하락 = 지수 종가 vs 전일 종가. %s. 여섯 칸 모두 플러스면 %s" % (
         spans, "O (충족)" if sp_["동시만족"] else "X (미충족)"),
         ["구간", "일수", "합계", "일평균", "승일"], rows, [84, 44, 92, 80, 50], ()))
@@ -843,7 +843,7 @@ def combo_ok(names, daily):
 
 
 SCORE_MODE = "점수순"
-RANK_MODES = tuple(engine.AUTO_MODES) + (SCORE_MODE,)      # 전체전략 조합 순위 기준(메인화면 자동 구성은 AUTO_MODES 그대로)
+RANK_MODES = tuple(core.AUTO_MODES) + (SCORE_MODE,)      # 전체전략 조합 순위 기준(메인화면 자동 구성은 AUTO_MODES 그대로)
 
 
 # (키, 선정 기간, 확인 기간, 선정 구간 ((번호, 등분 수), ...))
@@ -980,7 +980,7 @@ def remix_s15(res):
 
 
 def add_main_strategies(res, out, swap=None):
-    """메인화면 전략(engine 결과, 전략당 100만원)을 전체전략 단위로 바꿔 합친다. 날짜는 공통 날짜만."""
+    """메인화면 전략(core 결과, 전략당 100만원)을 전체전략 단위로 바꿔 합친다. 날짜는 공통 날짜만."""
     scale = res["capital"] / 1000000.0
     by_date = {d["date"]: d["vals"] for d in out["daily"]}
     common = [d for d in res["market"] if d["date"] in by_date]
@@ -1082,17 +1082,17 @@ def main_export(res):
 
 
 def compare_report(main, trade, amount):
-    """ON/OFF 전략별 총손익·MDD 비교. main = {ON/OFF: engine 결과}, trade = {ON/OFF: 전체전략 결과}."""
+    """ON/OFF 전략별 총손익·MDD 비교. main = {ON/OFF: core 결과}, trade = {ON/OFF: 전체전략 결과}."""
     table = {}
     for tag, res in main.items():
         for s in res["order"]:
             v = [d["vals"][s] for d in res["daily"] if s in d["vals"]]
-            table.setdefault(("메인", L(s)), {})[tag] = (sum(v), engine.mdd(v))
+            table.setdefault(("메인", L(s)), {})[tag] = (sum(v), core.mdd(v))
     for tag, res in trade.items():
         k = amount / res["capital"]
         for r in res["rows"] + res.get("hidden_rows", []):
             v = [(res["recs"].get(d["date"], {}).get(r["key"]) or {}).get("pnl", 0.0) * k for d in res["market"]]
-            table.setdefault(("전체전략", r["name"]), {})[tag] = (sum(v), engine.mdd(v))
+            table.setdefault(("전체전략", r["name"]), {})[tag] = (sum(v), core.mdd(v))
     out = ["구분\t전략\t추격ON 총손익\t추격ON MDD\t추격OFF 총손익\t추격OFF MDD\t총손익 차이(ON-OFF)"]
     for (group, name), got in table.items():
         cells = [("%.0f" % x) for tag in ("ON", "OFF") for x in got.get(tag, ())] if len(got) == 2 else \
@@ -1176,10 +1176,10 @@ def trade_report(res, data, amount):
     dates = [d["date"] for d in data["market"]]
     rows = listed_rows(data["rows"])
     names = {r["key"]: r["name"] for r in data["rows"]}
-    on = [label for label, flag in (("채널 방향", engine.FILTER_CH), ("방향 일치", engine.FILTER_DIR),
-                                    ("개인·지수 동행", engine.FILTER_FLOW_SAME), ("합의 시 지수 역행", engine.FILTER_CONS_IDX),
-                                    ("다수결 65%", engine.FILTER_VOTE),
-                                    ("볼린저 방향", engine.FILTER_BB)) if flag]
+    on = [label for label, flag in (("채널 방향", core.FILTER_CH), ("방향 일치", core.FILTER_DIR),
+                                    ("개인·지수 동행", core.FILTER_FLOW_SAME), ("합의 시 지수 역행", core.FILTER_CONS_IDX),
+                                    ("다수결 65%", core.FILTER_VOTE),
+                                    ("볼린저 방향", core.FILTER_BB)) if flag]
     out = ["=== 전체전략 백테스트 ===", "추격금지 " + ("적용" if res.get("chase") else "미적용"),
            "진입 필터 " + (", ".join(on) or "없음"),
            "전체전략 %s ~ %s (%d일) · 전략당 %s원 · 지연 %d분 · 슬리피지 %d틱" % (
@@ -1374,8 +1374,8 @@ class BacktestApp(App):
         self._build_chips()
         mgrid = GridLayout(cols=4, size_hint_y=None, height=dp(46), spacing=dp(6))
         self.auto_chips = {}
-        cur_auto = saved0.get("_auto") if saved0.get("_auto") in engine.AUTO_MODES else "수동"
-        for key in ("수동",) + tuple(engine.AUTO_MODES):
+        cur_auto = saved0.get("_auto") if saved0.get("_auto") in core.AUTO_MODES else "수동"
+        for key in ("수동",) + tuple(core.AUTO_MODES):
             chip = Chip(key, on=key == cur_auto)
             chip.bind(state=self._mode_state)
             mgrid.add_widget(chip)
@@ -1475,6 +1475,7 @@ class BacktestApp(App):
         import ranking as rank_pick
         sm.add_widget(rank_pick.pick_build(self, globals()))
         Window.bind(on_keyboard=self._on_key)
+        Clock.schedule_once(self._restore_last_result, 0.5)
 
         frame = BoxLayout(orientation="vertical")
         frame.add_widget(sm)
@@ -1524,7 +1525,7 @@ class BacktestApp(App):
         root = _column(padding=[dp(16), dp(14), dp(16), dp(22)], spacing=12)
         scroll.add_widget(root)
         self.trade_res = None
-        self.trade_mode, self.trade_combo, self.trade_sel = engine.AUTO_MODES[0], None, set()
+        self.trade_mode, self.trade_combo, self.trade_sel = core.AUTO_MODES[0], None, set()
         self.trade_with_main = True
         self.trade_top = 5
         self.trade_split = "rank"
@@ -1658,19 +1659,19 @@ class BacktestApp(App):
                 res.update(rank_combos(res))
                 try:                                 # 실패해도 전체전략 결과는 유지
                     say("메인화면 전략 계산 중")
-                    raw = engine.load_cached(main_path, cache_dir=self.user_data_dir, progress=say)
+                    raw = core.load_cached(main_path, cache_dir=self.user_data_dir, progress=say)
                     # 메인화면의 최적·최적1·최적2 (구성이 있는 것만). 자동 탐색이면 메인화면에 나온 구성을 그대로 쓴다.
                     combos = {n: list(self.combos[n]) for n in SLOT_NAMES}
                     sel = next((k for k, c in self.auto_chips.items() if c.active), "수동")
                     best, auto = combos["최적"], None
-                    if sel in engine.AUTO_MODES:
+                    if sel in core.AUTO_MODES:
                         best = list((getattr(self, "res", None) or {}).get("best") or [])
                         auto = None if best else "전체"
                     mixes = [n for n in SLOT_NAMES if combos[n] or (n == "최적" and (best or auto))]
                     if not best and not auto:
                         mixes = [n for n in mixes if n != "최적"]
                     need = set(MAIN_ROWS) | set(POOL if auto else best)
-                    for n in engine.SLOTS:
+                    for n in core.SLOTS:
                         need |= set(combos[n])
                     if need & {"1", "2", "1+2", "B-1", "B-2", "B-3"}:
                         need.add("B")
@@ -1679,11 +1680,11 @@ class BacktestApp(App):
                                          runs=runs if main_path == used else None, apply=per and self.opt_chip.active,
                                          opts=self._saved_opts(), frozen=self._load_frozen())
                     keys = list(MAIN_ROWS + NIGHT) + mixes
-                    out = engine.run_backtest(raw, keys, override=swap, progress=say,
-                                              capital={x: 1000000 for x in engine.STRATS + list(self.extra)},
+                    out = core.run_backtest(raw, keys, override=swap, progress=say,
+                                              capital={x: 1000000 for x in core.STRATS + list(self.extra)},
                                               best=best, auto=auto, auto_pool=(POOL if auto else None),
                                               auto_main=sel, delay=delay, slip=slip,
-                                              slots={n: combos[n] for n in engine.SLOTS}, extra=dict(self.extra),
+                                              slots={n: combos[n] for n in core.SLOTS}, extra=dict(self.extra),
                                               max_entries=live_rules.MAX_ENTRIES, chase=chase, chase_off=self._chase_off_names() if per else ())
                     for n in mixes:          # 구성 전략 모두 거래 내역이 있으면 1/n 로 합쳐 상세분석에 보여 준다
                         mem = out["best"] if n == "최적" else combos[n]
@@ -1710,6 +1711,7 @@ class BacktestApp(App):
         self.trade_run.disabled = False
         self.trade_full = self.trade_res = res
         self._run_sig, self._kept_badges = self._settings_sig(), None
+        self._save_last_result()
         self.trade_combo, self.trade_sel = None, set()
         if res:
             self._refresh_extra()
@@ -1743,7 +1745,7 @@ class BacktestApp(App):
                 failed += 1
         self.trade_res, self.trade_combo, self.trade_sel = None, None, set()
         self.trade_full = None
-        self.trade_mode, self.trade_split = engine.AUTO_MODES[0], "rank"
+        self.trade_mode, self.trade_split = core.AUTO_MODES[0], "rank"
         self.trade_fail.clear_widgets()
         self._render_trading()
         _set_badge(self.trade_badge, "분석 준비")
@@ -1904,7 +1906,7 @@ class BacktestApp(App):
             n = sum((r or {}).get("trades", 0) for r in recs)
             w = sum((r or {}).get("wins", 0) for r in recs)
             keys.append((var, label))
-            rows.append([label, won(sum(v) * k), str(n), "%.0f%%" % (100.0 * w / n) if n else "-", won(engine.mdd(v) * k)])
+            rows.append([label, won(sum(v) * k), str(n), "%.0f%%" % (100.0 * w / n) if n else "-", won(core.mdd(v) * k)])
         card = _column(spacing=6, padding=dp(14))
         _round(card, C_CARD, 14)
         card.add_widget(_text("필터 효과 비교", 14, C_GOLD, bold=True, h=24))
@@ -2093,8 +2095,8 @@ class BacktestApp(App):
             flow, cons = flags[:2]
         except Exception:
             flags, flow, cons = [], True, True
-        engine.FILTER_FLOW_SAME, engine.FILTER_CONS_IDX = bool(flow), bool(cons)
-        engine.FILTER_CH, engine.FILTER_DIR, engine.FILTER_VOTE, engine.FILTER_BB = (flags[2:] + [False] * 4)[:4]
+        core.FILTER_FLOW_SAME, core.FILTER_CONS_IDX = bool(flow), bool(cons)
+        core.FILTER_CH, core.FILTER_DIR, core.FILTER_VOTE, core.FILTER_BB = (flags[2:] + [False] * 4)[:4]
         import analysis as gate
         gate.BY_KEY.clear()
         try:
@@ -2181,7 +2183,7 @@ class BacktestApp(App):
             self._notice("전체전략을 먼저 실행해 주세요.")
             return
         names = ("FILTER_FLOW_SAME", "FILTER_CONS_IDX", "FILTER_CH", "FILTER_DIR", "FILTER_VOTE", "FILTER_BB")
-        keep = [getattr(engine, n) for n in names]
+        keep = [getattr(core, n) for n in names]
         path, delay, slip = full["path"], full["delay"], full["slip"]
         self.run_btn.disabled = self.trade_run.disabled = True     # 계산 중 필터 변경·실행 차단
         button.disabled = True
@@ -2210,11 +2212,11 @@ class BacktestApp(App):
                 locked = True
                 base = run("기준")
                 for i, n in enumerate(names):
-                    setattr(engine, n, not keep[i])
+                    setattr(core, n, not keep[i])
                     try:
                         other = run("필터 %d/6" % (i + 1))
                     finally:
-                        setattr(engine, n, keep[i])
+                        setattr(core, n, keep[i])
                     got[i] = (base, other) if keep[i] else (other, base)
             except Exception as e:
                 traceback.print_exc()
@@ -2241,7 +2243,7 @@ class BacktestApp(App):
             self._save_own_filters()
         else:
             for n, v in zip(gate.FILTER_NAMES, flags):
-                setattr(engine, n, v)
+                setattr(core, n, v)
             try:
                 with open(os.path.join(self.user_data_dir, "filters.json"), "w", encoding="utf-8") as f:
                     json.dump(flags, f)
@@ -2256,7 +2258,7 @@ class BacktestApp(App):
         names = ("FILTER_FLOW_SAME", "FILTER_CONS_IDX", "FILTER_CH", "FILTER_DIR", "FILTER_VOTE", "FILTER_BB")
         import analysis as gate
         own = tuple(sorted((k, v) for k, v in gate.BY_KEY.items() if v != gate.common_filters()))
-        return tuple(getattr(engine, n) for n in names) + (self.opt_chip.active, own)
+        return tuple(getattr(core, n) for n in names) + (self.opt_chip.active, own)
 
     def _is_stale(self):
         return bool(self.trade_res) and self._settings_sig() != getattr(self, "_run_sig", None)
@@ -2523,7 +2525,7 @@ class BacktestApp(App):
         return unified.BOT.get(key[2:], key) if key.startswith("M:") else key
 
     def _chase_off_names(self):
-        """추격금지를 해제한 전략의 engine 이름."""
+        """추격금지를 해제한 전략의 core 이름."""
         import analysis as unified
         return ({n for n, b in unified.BOT.items() if b in self.chase_off} |
                 {k[2:] for k in self.chase_off if k.startswith("M:")})
@@ -2571,7 +2573,7 @@ class BacktestApp(App):
         if not (self.opt_chip.active and self.chase and delay == 1 and slip == 1 and True in runs and False in runs):
             return "봇 파일 유지 (매매옵션·추격금지 ON, 지연 1분·1틱일 때만 갱신)"
         import analysis as gate
-        if engine.FILTER_CH or engine.FILTER_DIR or engine.FILTER_VOTE or engine.FILTER_BB or gate.BY_KEY:     # 봇에 없는 설정
+        if core.FILTER_CH or core.FILTER_DIR or core.FILTER_VOTE or core.FILTER_BB or gate.BY_KEY:     # 봇에 없는 설정
             return "봇 파일 유지 (채널·방향 일치·다수결·볼린저 필터 또는 전략별 필터가 있으면 갱신 안 함)"
         android = platform == "android"       # 휴대폰 기록은 봇이 읽지 않는다(고정값·자료 길이 확인용)
         try:
@@ -2855,7 +2857,7 @@ class BacktestApp(App):
     def _peek(self, p):
         """계산 전에 마지막 자료일을 읽어 보여 준다(작업 스레드)."""
         try:
-            key = (p, engine._file_key(p))
+            key = (p, core._file_key(p))
         except Exception:
             return
         if key == self._peek_key:             # 내용이 그대로면 다시 읽지 않는다
@@ -2864,7 +2866,7 @@ class BacktestApp(App):
 
         def work():
             try:
-                ds = engine.peek_dates(p)
+                ds = core.peek_dates(p)
             except Exception:
                 ds = []
             Clock.schedule_once(lambda dt: self._peeked(p, ds))
@@ -2877,7 +2879,7 @@ class BacktestApp(App):
         self._show_last(ds[-1])
 
     def _show_last(self, last):
-        miss = engine.missing_weekdays(last, date.today())
+        miss = core.missing_weekdays(last, date.today())
         text = "마지막 자료 %s" % last[5:]
         if miss:
             text += " · 평일 %d일 비어 있음" % len(miss)
@@ -3287,7 +3289,7 @@ class BacktestApp(App):
             return
         opts = [k for k, cb in self.checks.items() if cb.active]
         best = list(self.combos["최적"])
-        empty = [n for n in engine.SLOTS if n in opts and not self.combos[n]]
+        empty = [n for n in core.SLOTS if n in opts and not self.combos[n]]
         if empty:
             self.set_status("%s 구성 전략을 하나 이상 고르세요" % ", ".join(empty))
             return
@@ -3295,7 +3297,7 @@ class BacktestApp(App):
             self.set_status("전략을 하나 이상 선택하세요")
             return
         sel = next((k for k, cb in self.auto_chips.items() if cb.active), "수동")
-        auto = "전체" if sel in engine.AUTO_MODES else None
+        auto = "전체" if sel in core.AUTO_MODES else None
         if auto:                                  # 순위 검토는 후보 칩과 무관하게 모든 전략 대상
             if "최적" not in opts:
                 opts.append("최적")
@@ -3320,7 +3322,7 @@ class BacktestApp(App):
             self.set_status("분석 구간 날짜가 올바르지 않습니다. 달력에서 다시 고르세요")
             return
         ex["start_date"], ex["end_date"] = st or None, en or None
-        ex.update(chase=self.chase, chase_off=self._chase_off_names(), slots={n: list(self.combos[n]) for n in engine.SLOTS}, extra=dict(self.extra))
+        ex.update(chase=self.chase, chase_off=self._chase_off_names(), slots={n: list(self.combos[n]) for n in core.SLOTS}, extra=dict(self.extra))
         self.run_btn.disabled = True
         self.copy_btn.disabled = True
         self.pick_btn.disabled = True
@@ -3328,7 +3330,7 @@ class BacktestApp(App):
         _set_badge(self.state_badge, "계산 중", C_HEAD)
         self.exec_opt = ex
         self.exec_opt_apply = self.opt_chip.active
-        self.caps = {k: self.trade_amount for k in engine.STRATS + list(self.extra)}
+        self.caps = {k: self.trade_amount for k in core.STRATS + list(self.extra)}
         try:
             with open(os.path.join(self.user_data_dir, "capital.json"), "w", encoding="utf-8") as f:
                 json.dump(dict(_amount100=self.trade_amount, _best=best, _best1=self.combos["최적1"], _best2=self.combos["최적2"], _chase=self.chase, _auto=sel, _start=st, _end=en, _preset=self.preset, _dates=self.avail_dates, delay=ex["delay"], slip=ex["slip"]), f)
@@ -3348,8 +3350,8 @@ class BacktestApp(App):
                     self._copy_to_internal(uri)
                 except Exception:
                     extra.append((date.today().isoformat(), "원본", "다시 읽지 못해 마지막 사본으로 계산. 파일을 다시 선택하세요"))
-            raw = engine.load_cached(path, cache_dir=self.user_data_dir, progress=prog)
-            extra += engine.track_history(raw, self.user_data_dir)
+            raw = core.load_cached(path, cache_dir=self.user_data_dir, progress=prog)
+            extra += core.track_history(raw, self.user_data_dir)
             self.avail_dates = sorted(raw)          # 달력에서 고를 수 있는 거래일
             self.dates_full = True
             if self.preset:                         # 구간 버튼은 읽은 자료 기준으로 날짜 확정
@@ -3384,7 +3386,7 @@ class BacktestApp(App):
                 extra += [(today, "매매옵션", "%s: %s [%s]" % (k, option_gate.opt_label(o), s)) for k, (o, s) in sorted(applied.items())]
             extra.append((date.today().isoformat(), "봇 파일", self._export_bot(runs, x["delay"], x["slip"])))
             prog("계산 중...")
-            res = engine.run_backtest(raw, opts, override=swap, progress=prog, capital=self.caps, best=self.best, auto=self.auto, auto_pool=(POOL if self.auto else None), auto_main=self.auto_main,
+            res = core.run_backtest(raw, opts, override=swap, progress=prog, capital=self.caps, best=self.best, auto=self.auto, auto_pool=(POOL if self.auto else None), auto_main=self.auto_main,
                                       max_entries=live_rules.MAX_ENTRIES, **self.exec_opt)
             res["warnings"] = extra + res["warnings"] + self._extra_warnings(res)
             Clock.schedule_once(lambda dt: self._done(res))
@@ -3402,8 +3404,59 @@ class BacktestApp(App):
         _set_badge(self.state_badge, "오류", C_UP)
         self.run_btn.disabled = self.pick_btn.disabled = False
 
+    def _last_result_file(self):
+        return os.path.join(self.user_data_dir, "last_result.pkl")
+
+    def _save_last_result(self):
+        """마지막 계산 결과를 앱 전용 폴더에 남겨, 앱을 다시 켜도 순위가 보이게 한다."""
+        import pickle
+        try:
+            payload = {"main": self.res, "trade": self.trade_full, "sig": self._settings_sig()}
+            with open(self._last_result_file(), "wb") as f:
+                pickle.dump(payload, f)
+        except Exception:
+            traceback.print_exc()          # 저장 실패해도 앱 동작에는 영향 없음
+
+    def _restore_last_result(self, *_):
+        """시작 때 저장된 결과를 다시 채운다. 설정이 바뀌었으면 옛 결과는 보여 주지 않는다."""
+        import pickle
+        try:
+            with open(self._last_result_file(), "rb") as f:
+                p = pickle.load(f)
+            if p.get("sig") != self._settings_sig():
+                return
+            if p.get("main"):
+                self._done(p["main"])
+            trade = p.get("trade")
+            if trade:
+                self.trade_full = self.trade_res = trade
+                self.trade_combo, self.trade_sel = None, set()
+                self._run_sig, self._kept_badges = p["sig"], None
+                self._refresh_extra()
+                self._range_refresh()
+                self._apply_trade_range()
+                self._render_trading()
+                _set_badge(self.trade_badge, "분석 완료")
+                self.trade_src.text = trade.get("source", "")
+                self.copy_btn.disabled = False
+        except FileNotFoundError:
+            return
+        except Exception:
+            traceback.print_exc()
+
+    def _open_trade_from_main(self, key):
+        """메인 전략 수익 순위를 누르면 전체전략 상세분석으로 간다. 없으면 메인 상세분석."""
+        if not self.trade_res or not hasattr(self, "shown_rows"):
+            return self.open_detail(key)
+        idx = next((i for i, r in enumerate(self.shown_rows) if r["key"] == "M:" + key), None)
+        if idx is None:
+            return self.open_detail(key)
+        self.open_trading()
+        self.open_trade_detail(idx)
+
     def _done(self, res):
         self.res = res
+        self._save_last_result()
         self.run_btn.disabled = self.pick_btn.disabled = False
         self.copy_btn.disabled = False
         self.set_status("")
@@ -3411,7 +3464,7 @@ class BacktestApp(App):
             _set_badge(self.state_badge, "자료 확인", C_AMBER)
         else:
             _set_badge(self.state_badge, "분석 완료")
-        self.warn_lb.text = "\n".join(engine.warning_lines(res["warnings"]))
+        self.warn_lb.text = "\n".join(core.warning_lines(res["warnings"]))
         self.avail_dates = sorted(set(self.avail_dates) | {res["last_date"]})
         self._show_last(res["last_date"])
         self.days_lb.text = "%d 거래일" % res["n"]
@@ -3474,7 +3527,7 @@ class BacktestApp(App):
         return os.path.join(self.user_data_dir, "added.json")
 
     def _register_extra(self):
-        engine.EXTRA_NAMES.clear()
+        core.EXTRA_NAMES.clear()
         for i, (key, x) in enumerate(self.extra.items()):
             for old, new in (("손실지수0.2%", "수급손실50%"), ("메인 수급손실50%", "수급손실50%"), ("전략15(4분할)", "수급4개"), ("전략15", "수급4개"), ("전략3′", "1개외기"), ("전략7", "2개반외기"), ("전략8", "3개반증감"),
                              ("수급4개 A1", "수급4개 4지수1.0%"), ("A1 모멘텀", "4지수1.0%"), ("A2 모멘텀", "지수0.2%")):
@@ -3486,7 +3539,7 @@ class BacktestApp(App):
                 x["name"] = x["name"].replace(old, new)
             if x["name"].lstrip("★") == "pcf":
                 x["name"] = x["name"].replace("pcf", "개인지수")
-            engine.EXTRA_NAMES[key] = x["name"]
+            core.EXTRA_NAMES[key] = x["name"]
             SERIES_COL[key] = EXTRA_COLORS[i % len(EXTRA_COLORS)]
 
     def _load_extra(self):
@@ -3517,7 +3570,7 @@ class BacktestApp(App):
         """전체전략 결과의 한 전략 -> 메인화면에 넣을 100만원 기준 일손익·거래."""
         full = self.trade_full or self.trade_res
         data = full.get("all", full)
-        k = engine.CAPITAL / data["capital"]
+        k = core.CAPITAL / data["capital"]
         got = {d["date"]: data["recs"][d["date"]][key] for d in data["market"] if key in data["recs"].get(d["date"], {})}
         return {"pnl": {d: r.get("pnl", 0.0) * k for d, r in got.items()},
                 "tr": {d: [[t[0], t[4] * k] for t in r.get("tr", [])] for d, r in got.items()},
@@ -3601,7 +3654,7 @@ class BacktestApp(App):
         box.clear_widgets()
         res = getattr(self, "res", None)
         sel = next((k for k, cb in self.auto_chips.items() if cb.active), "수동")
-        if res and sel in engine.AUTO_MODES:
+        if res and sel in core.AUTO_MODES:
             ac = auto_card(res, sel)
             if ac is not None:
                 box.add_widget(ac)
@@ -3729,6 +3782,28 @@ class BacktestApp(App):
         self.body.add_widget(lb)
         self.body.add_widget(sv)
 
+    def _in_trade(self, s):
+        """전체전략 계산 결과에 있는 전략인지. 전체전략을 실행하기 전에는 모두 보인다."""
+        tr = self.trade_res
+        if not tr or not tr.get("market") or not tr.get("recs"):
+            return True
+        d0 = tr["market"][0]["date"]
+        recs = tr["recs"].get(d0, {})
+        return ("M:" + s) in recs or s in recs
+
+    def _rank_stats(self, s):
+        """전략 수익 순위 값. 전체전략 결과에 같은 전략이 있으면 그 값으로 계산해 두 화면의 숫자를 맞춘다."""
+        tr = self.trade_res
+        if tr and tr.get("market") and tr.get("recs"):
+            common = tr["market"]
+            for key in ("M:" + s, s):
+                vals = [tr["recs"].get(d["date"], {}).get(key, {}).get("pnl") for d in common]
+                if common and all(v is not None for v in vals):
+                    m = core.summarize(vals)
+                    m["ret"] = m["total"] / tr["capital"] * 100
+                    return m, core.split_stats(None, vals, [d["up"] for d in common])
+        return self.res["summary"][s], self.res["splits"][s]
+
     def _show_chart(self):
         res = self.res
         o, dates = res["order"], res["dates"]
@@ -3815,12 +3890,13 @@ class BacktestApp(App):
                "D": "종가→익일 시가", "D2": "단독신호 절반 매수", "D2x1": "종가D2 단독신호 1배", "규칙1": "종가D 외기 단독", "규칙2": "종가D 30분 단독", "pce": "개인수급 반대 3창", "최적": " & ".join(map(L, best)) or "균등 평균"}
         SUB.update({n: " & ".join(map(L, v)) for n, v in res.get("slots", {}).items()})
         self.top.add_widget(_text("전략 수익 순위", 15, C_GOLD, h=26, bold=True))
-        for i, s in enumerate(sorted(shown, key=lambda k: -res["summary"][k]["total"]), 1):
-            m_ = res["summary"][s]
-            sp_ = res["splits"][s]
+        shown = [k for k in shown if self._in_trade(k)] or shown
+        stats = {k: self._rank_stats(k) for k in shown}
+        for i, s in enumerate(sorted(shown, key=lambda k: -stats[k][0]["total"]), 1):
+            m_, sp_ = stats[s]
             row = TapRow(size_hint_y=None, height=dp(74), padding=[dp(12), dp(7)], spacing=dp(8))
             _round(row, C_CARD, 10)
-            row.bind(on_release=lambda _w, key=s: self.open_detail(key))
+            row.bind(on_release=lambda _w, key=s: self._open_trade_from_main(key))
             row.add_widget(_text(str(i), 15, C_TEAL, bold=True, size_hint_x=None, width=dp(22)))
             mid = BoxLayout(orientation="vertical")
             mid.add_widget(_text(L(s), 15, C_TEXT, bold=True, shorten=True))
@@ -3904,7 +3980,7 @@ class BacktestApp(App):
     def _export_parts(self, cfg, say):
         """[(시트 머리글, [(제목, 글)])], 실패 목록. 화면의 결과는 바꾸지 않는다."""
         amount, combos, sel = cfg["amount"], cfg["combos"], cfg["sel"]
-        raw = engine.load_cached(cfg["path"], cache_dir=self.user_data_dir, progress=say)
+        raw = core.load_cached(cfg["path"], cache_dir=self.user_data_dir, progress=say)
 
         def dates_of(dates):
             if cfg["preset"]:
@@ -3912,9 +3988,9 @@ class BacktestApp(App):
             return cfg["range"]["start"], cfg["range"]["end"]
 
         start, end = dates_of(sorted(raw))
-        slots = [n for n in engine.SLOTS if combos[n]]
+        slots = [n for n in core.SLOTS if combos[n]]
         opts = list(dict.fromkeys(BEST_POOL + ["A1"] + slots + list(cfg["extra"]) + ["최적"]))
-        caps = {k: amount for k in engine.STRATS + list(cfg["extra"])}
+        caps = {k: amount for k in core.STRATS + list(cfg["extra"])}
         main, trade, fails, groups, parts_of, full_of = {}, {}, [], [], {}, {}
         applied_of, used_path = {}, None
         for tag, on in (("ON", True), ("OFF", False)):
@@ -3924,19 +4000,19 @@ class BacktestApp(App):
                 step("메인화면 전략 계산 중")
                 kw = dict(progress=step, capital=caps, max_entries=live_rules.MAX_ENTRIES, delay=cfg["delay"],
                           slip=cfg["slip"], start_date=start or None, end_date=end or None, chase=on,
-                          slots={n: combos[n] for n in engine.SLOTS}, extra=cfg["extra"])
+                          slots={n: combos[n] for n in core.SLOTS}, extra=cfg["extra"])
                 kw["override"] = unified.build(cfg["path"], BEST_POOL, cfg["delay"], cfg["slip"], on,
                                                cache_dir=self.user_data_dir, progress=step, opts=cfg["saved"],
                                                apply=cfg["opt_apply"], used=applied_of.setdefault(tag, {}),
                                                frozen=self._load_frozen())
                 auto = dict(auto="전체", auto_pool=POOL, auto_main=sel)
                 if sel == "수동" and combos["최적"]:       # 최적 곡선은 직접 고른 구성, 순위표는 자동 탐색
-                    res = engine.run_backtest(raw, opts, best=combos["최적"], **kw)
-                    res["auto_all"] = engine.run_backtest(raw, opts, **auto, **kw).get("auto_all")
+                    res = core.run_backtest(raw, opts, best=combos["최적"], **kw)
+                    res["auto_all"] = core.run_backtest(raw, opts, **auto, **kw).get("auto_all")
                 else:
-                    res = engine.run_backtest(raw, opts, **auto, **kw)
+                    res = core.run_backtest(raw, opts, **auto, **kw)
                 main[tag] = res
-                parts.append(("메인", engine.report(res) + "\n" + main_export(res)))
+                parts.append(("메인", core.report(res) + "\n" + main_export(res)))
             except Exception as e:
                 traceback.print_exc()
                 fails.append("%s 메인" % tag)
@@ -4023,9 +4099,9 @@ class BacktestApp(App):
         if cfg["extra"]:
             info.append("랭킹에서 추가한 전략은 저장 당시 값이라 ON/OFF 가 같습니다")
         info.append("진입 필터(다른 시트에 적용)\t" + (", ".join(label for label, on in (
-            ("채널 방향", engine.FILTER_CH), ("방향 일치", engine.FILTER_DIR), ("개인·지수 동행", engine.FILTER_FLOW_SAME),
-            ("합의 시 지수 역행", engine.FILTER_CONS_IDX), ("다수결 65%", engine.FILTER_VOTE),
-            ("볼린저 방향", engine.FILTER_BB)) if on) or "없음"))
+            ("채널 방향", core.FILTER_CH), ("방향 일치", core.FILTER_DIR), ("개인·지수 동행", core.FILTER_FLOW_SAME),
+            ("합의 시 지수 역행", core.FILTER_CONS_IDX), ("다수결 65%", core.FILTER_VOTE),
+            ("볼린저 방향", core.FILTER_BB)) if on) or "없음"))
         import analysis as gate
         for k, v in sorted(gate.BY_KEY.items()):
             info.append("전략별 진입 필터 %s\t%s" % (k, ", ".join(n for n, on in zip(
@@ -4045,18 +4121,18 @@ class BacktestApp(App):
         import analysis as unified
         import reports
         names = ("CH", "DIR", "FLOW_SAME", "VOTE", "BB")
-        keep = [getattr(engine, "FILTER_" + n) for n in names]
+        keep = [getattr(core, "FILTER_" + n) for n in names]
         runs = {}
         try:
             for i, (label, on) in enumerate(reports.FILTER_CASES):
                 for n in names:
-                    setattr(engine, "FILTER_" + n, n in on)
+                    setattr(core, "FILTER_" + n, n in on)
                 step = lambda m: say("필터 비교 %s (%d/%d)\n%s" % (label, i + 1, len(reports.FILTER_CASES), m))
                 runs[label] = unified.run_all(path, progress=step, delay=cfg["delay"], slip=cfg["slip"],
                                               cache_dir=self.user_data_dir, chase=cfg["chase"])
         finally:
             for n, v in zip(names, keep):
-                setattr(engine, "FILTER_" + n, v)
+                setattr(core, "FILTER_" + n, v)
         market = [d["date"] for d in runs[reports.FILTER_CASES[0][0]]["market"]]
         return reports.filter_sheets(runs, cfg["amount"], *dates_of(market))
 
