@@ -5,6 +5,31 @@ import threading
 import traceback
 
 _lock = None
+_fg_count = 0
+_fg_lock = threading.Lock()
+
+
+def _foreground(start):
+    """계산 스레드가 여럿이어도 서비스는 하나만 켜고, 마지막 계산이 끝나면 끈다. 실패해도 계산은 계속한다."""
+    global _fg_count
+    with _fg_lock:
+        _fg_count = max(0, _fg_count + (1 if start else -1))
+        n = _fg_count
+    if (start and n != 1) or (not start and n != 0):
+        return
+    try:
+        from kivy.utils import platform
+        if platform != "android":
+            return
+        from jnius import autoclass
+        act = autoclass("org.kivy.android.PythonActivity").mActivity
+        svc = autoclass("org.quant.btapp.ServiceCalc")     # buildozer.spec 의 services = Calc:... 에 대응
+        if start:
+            svc.start(act, "")
+        else:
+            svc.stop(act)
+    except Exception:
+        traceback.print_exc()
 
 
 def _wake_lock():
@@ -31,6 +56,7 @@ class Thread(threading.Thread):
 
     def run(self):
         held = False
+        _foreground(True)
         try:
             if self._wake is not None:
                 try:
@@ -48,3 +74,4 @@ class Thread(threading.Thread):
                     detach()
                 except Exception:
                     traceback.print_exc()
+            _foreground(False)
