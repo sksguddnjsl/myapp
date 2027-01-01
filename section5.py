@@ -53,16 +53,17 @@ def _compute(app, key):
     dates = [d["date"] for d in info["view"]["market"]]
     cond = "%s ~ %s · 지연 %s분 · 슬리피지 %s틱 · 수수료 %s" % (
         dates[0], dates[-1], res.get("delay", "-"), res.get("slip", "-"), reports.FEE_TEXT)
-    got = {"judged": None, "filters": None}
+    got, errors = {"judged": None, "filters": None}, {}
     steps = (("judged", lambda: gate.judge(info["raw"], key)),
              ("filters", lambda: solo_report.filter_rows(gate, res, info, key, dates, app.user_data_dir)))
     for name, fn in steps:
         try:
             got[name] = fn()
-        except Exception:
+        except Exception as e:
             traceback.print_exc()
+            errors[name] = "%s: %s" % (type(e).__name__, e)
     doc = _Capture()
-    solo_report.make(os.devnull, info, cond, key, got["judged"], got["filters"], doc=doc)
+    solo_report.make(os.devnull, info, cond, key, got["judged"], got["filters"], doc=doc, errors=errors)
     return doc.blocks
 
 
@@ -79,7 +80,7 @@ def _open(app, name, blocks, origin, ui):
     outer.add_widget(view)
     scr.add_widget(outer)
     # 최종 권장을 맨 위에
-    at = next((i for i, b in enumerate(blocks) if b[0] == "h" and b[1].startswith("5.7")), len(blocks))
+    at = next((i for i, b in enumerate(blocks) if b[0] == "h" and "최종 권장" in b[1]), len(blocks))
     for b in blocks[at:] + blocks[:at]:
         if b[0] == "h":
             root.add_widget(ui["text"](b[1], 14, ui["head_color"], bold=True, h=28))

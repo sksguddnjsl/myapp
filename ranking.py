@@ -791,17 +791,19 @@ def pick_build(app, ui):
                     report_docx.FEE_TEXT)
                 if single:
                     import solo_report
-                    judged = None
+                    judged, errors = None, {}
                     try:
                         judged = unified.judge(info["raw"], single[0])
-                    except Exception:
+                    except Exception as e:
                         traceback.print_exc()
+                        errors["judged"] = "%s: %s" % (type(e).__name__, e)
                     filters = None
                     try:
                         filters = solo_report.filter_rows(unified, res, info, single[0], dates, app.user_data_dir)
-                    except Exception:
+                    except Exception as e:
                         traceback.print_exc()
-                    solo_report.make(temp, info, cond, single[0], judged, filters)
+                        errors["filters"] = "%s: %s" % (type(e).__name__, e)
+                    solo_report.make(temp, info, cond, single[0], judged, filters, errors=errors)
                 else:
                     plan_report.make(temp, info, cond)
             except BaseException as e:

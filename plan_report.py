@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """전략 상세분석 리포트(docx). 금액 단위 만원(1회 100만원)."""
+import bisect
 import datetime
 import itertools
 import random
+import traceback
 
 import ranking as strategy_score
 from reports import Doc, boot_sum, pct
@@ -85,7 +87,8 @@ def prepare(gate, res, data, folder, chase_off=(), saved=None, frozen=None, keep
     legs = {state[k] for k in LEGS if k in state}
     if "s15" in state and legs:
         state["s15"] = legs.pop() if len(legs) == 1 else "하위 혼합"
-    return {"view": view, "runs": runs, "raw": raw, "state": state, "excluded": excluded, "options": "base" in res}
+    return {"view": view, "runs": runs, "raw": raw, "state": state, "excluded": excluded, "options": "base" in res,
+            "ctx": (gate, res, folder)}
 
 
 def series(src, key, dates, k):
@@ -107,6 +110,65 @@ def _mdd(v):
 
 def _mix(a, b):
     return [(x + y) / 2 for x, y in zip(a, b)]
+
+
+def inverse_hold(info, dates):
+    """인버스 매일 09:30 매수 -> 마감. 전략과 같은 지연·슬리피지·수수료(마감가는 불리 체결 없음). 만원/100만원."""
+    gate, res, _ = info["ctx"]
+    m = gate.trading_bridge._load()
+    px, out = info["runs"][True]["px"], []
+    for d in dates:
+        tss, _k, inv, _i, close = px[d]
+        j = bisect.bisect_right(tss, 34200 + m._open_shift_sec(d) + res["delay"] * 60) - 1
+        buy, sell = inv[j] if j >= 0 else None, close.get("I") or inv[-1]
+        if not buy or not sell:
+            out.append(0.0)
+            continue
+        cost = (buy + res["slip"] * m._xf_etf_tick(buy)) * (1 + m.TRADE_FEE_RATE)
+        out.append((sell * (1 - m.TRADE_FEE_RATE) / cost - 1) * 100)
+    return out
+
+
+def hit_rates(info, dates):
+    """개인 30분 증감의 반대 신호(09:30~14:30)의 60분 뒤 지수 적중 -> 날짜별 [bool]."""
+    gate, res, folder = info["ctx"]
+    tb = gate.trading_bridge
+    m, data, px, out = tb._load(), tb.load_data(res["path"], None, folder), info["runs"][True]["px"], []
+    for d in dates:
+        pts = [p for p in data.get(d, []) if p.get("prsn") is not None]
+        t1 = [m._secs(p["t"]) for p in pts]
+        tss, idx = px[d][0], px[d][3]
+
+        def last(ts, vals, sec):
+            j = bisect.bisect_right(ts, sec) - 1
+            return vals[j] if j >= 0 else None
+        prsn, hits, shift = [p["prsn"] for p in pts], [], m._open_shift_sec(d)
+        for s in range(34200 + shift, 52200 + shift + 1, 1800):
+            a, b = last(t1, prsn, s - 1800), last(t1, prsn, s)
+            at = s + res["delay"] * 60
+            x, y = last(tss, idx, at), last(tss, idx, min(at + 3600, 55800))
+            if a is None or b is None or a == b or not x or not y or x == y:
+                continue
+            hits.append((b < a) == (y > x))
+        out.append(hits)
+    return out
+
+
+def _guard(v):
+    """장 마감에 가상 낙폭을 보고 다음 날 적용: -3만 절반, -4만 중단."""
+    out, total, peak, w = [], 0.0, 0.0, 1.0
+    for x in v:
+        out.append(x * w)
+        total += x
+        peak = max(peak, total)
+        w = 0.0 if w == 0 or total - peak <= -4 else 0.5 if total - peak <= -3 else 1.0
+    return out
+
+
+def _drop_best(v, count=2):
+    """수익이 가장 큰 날 count 개를 뺀 일손익(0 처리)과 뺀 날 위치."""
+    top = [i for i in sorted(range(len(v)), key=lambda i: -v[i])[:count] if v[i] > 0]
+    return [0.0 if i in top else x for i, x in enumerate(v)], sorted(top)
 
 
 def make(path, info, cond):
@@ -153,9 +215,9 @@ def make(path, info, cond):
     label = "%d월" % int(month[5:7])
     thirds = (range(n // 3), range(n // 3, 2 * n // 3), range(2 * n // 3, n))
     f = lambda x: "%.1f" % x
-    row = lambda name, v: [name, f(sum(v)), f(_mdd(v)), f(sum(v[i] for i in last))] + [f(sum(v[i] for i in t)) for t in thirds]
-    head = ["구성", "손익", "MDD", label, "전반", "중반", "후반"]
-    width = [34, 11, 11, 11, 11, 11, 11]
+    row = lambda name, v: [name, f(sum(v)), f(_mdd(v)), f(sum(v[i] for i in last))] + [f(sum(v[i] for i in t)) for t in thirds] + [f(sum(_drop_best(v)[0]))]
+    head = ["구성", "손익", "MDD", label, "전반", "중반", "후반", "2일제외"]
+    width = [30, 10, 10, 10, 10, 10, 10, 10]
     rank = sorted(S, key=lambda m: -sum(S[m]))
 
     def choose(idx):
@@ -174,6 +236,30 @@ def make(path, info, cond):
     one = rank[0]
     ci = boot_sum(A, 2000)
 
+    gate, res, folder = info["ctx"]
+
+    def trades(m):                      # 계열의 날짜별 [(방향, 손익 원)]
+        key, tag = meta[m]
+        src = data if tag in (None, "하위 설정") else runs[tag != "OFF"]
+        c = 1e6 / data["capital"]
+        return [[(t[0], t[4] * c) for t in (src["recs"].get(d, {}).get(key) or {}).get("tr", [])] for d in dates]
+    T = {m: trades(m) for m in (a, b)}
+    inv_share = {}
+    for m, days_ in T.items():
+        got = [t for day in days_ for t in day]
+        inv_share[m] = "%.0f%%" % (100.0 * sum(t[0] == "I" for t in got) / len(got)) if got else "-"
+    try:
+        inv = inverse_hold(info, dates)
+    except Exception:
+        traceback.print_exc()
+        inv = None
+    try:
+        hits = hit_rates(info, dates)
+    except Exception:
+        traceback.print_exc()
+        hits = None
+    rate = lambda xs: "%.1f%%" % (100.0 * sum(xs) / len(xs)) if xs else "-"
+
     doc = Doc()
     table = lambda h, r, w: doc.table(h, r, w)
     doc.text("전략 상세분석 리포트", 32, None, 80, True)
@@ -181,7 +267,8 @@ def make(path, info, cond):
 
     doc.h("1. 결론")
     doc.text("권장 후보는 A안입니다. %s 50만원과 %s 50만원을 함께 운용합니다. 판단 단계는 가상·소액 검증이며 증액은 보류합니다." % (a, b))
-    table(head, [row("A안", A), row(a + " 단독", S[a]), row(b + " 단독", S[b])], width)
+    table(head, [row("A안", A), row(a + " 단독", S[a]), row(b + " 단독", S[b])]
+          + ([row("인버스 매일 09:30→마감", inv)] if inv else []), width)
     doc.li("", "A안 손익 %s만, MDD %s만입니다. 손익 1위 %s은(는) %s만 / %s만입니다." % (f(sum(A)), f(_mdd(A)), one, f(sum(S[one])), f(_mdd(S[one]))))
     doc.li("", "A안 손익의 95%% 구간(5일 블록)은 %s ~ %s만입니다." % (f(pct(ci, .025)), f(pct(ci, .975))))
 
@@ -201,6 +288,10 @@ def make(path, info, cond):
         rows.append([m, need, now, "변경" if need in ("ON", "OFF") and need != now else "그대로"])
     table(["전략", "필요한 설정", "지금 설정", "할 일"], rows, [46, 18, 18, 18])
 
+    doc.h("2.2 A안 선정 기준과 방향 쏠림", 2)
+    doc.text("손익 상위 60개 계열의 2전략 조합(같은 구성 요소 제외) 중, 최고 조합 손익의 80% 이상에서 손익÷MDD(MDD 하한 0.5만)가 가장 큰 조합입니다.")
+    table(["전략", "인버스 진입 비중", "손익", "MDD"], [[m, inv_share[m], f(sum(S[m])), f(_mdd(S[m]))] for m in (a, b)], [46, 22, 16, 16])
+
     doc.h("3. 시장 환경")
     rows = []
     for m in sorted({d[:7] for d in dates}):
@@ -216,17 +307,37 @@ def make(path, info, cond):
     doc.h("5.1 후보 구성", 2)
     cands = [("A. " + a + " + " + b, A)] + [("%s. %s + %s" % (c, a, m), _mix(S[a], S[m]))
                                            for c, m in zip("BCD", [m for m in rank if m not in (a, b) and not clash(a, m)])]
-    table(head, [row(*c) for c in cands + [("E. %s 단독" % a, S[a]), ("F. %s 단독" % b, S[b])]], width)
+    table(head + ["손익÷MDD"], [row(*c) + [f(sum(c[1]) / max(-_mdd(c[1]), .5))]
+                               for c in cands + [("E. %s 단독" % a, S[a]), ("F. %s 단독" % b, S[b])]], width + [11])
 
     doc.h("5.2 추격금지 ON/OFF 비교 (전략별)", 2)
     table(["전략", "ON 손익", "ON MDD", "OFF 손익", "OFF MDD", "지금 설정"],
           [[name, f(sum(on)), f(_mdd(on)), f(sum(off)), f(_mdd(off)), now]
            for name, on, off, now in sorted(both, key=lambda x: -max(sum(x[1]), sum(x[2])))], [34, 13, 13, 13, 13, 14])
 
+    old = [i for i in range(n) if i not in last]
+    doc.h("6. %s 성과 원인 분석" % label)
+    doc.h("6.1 A안 거래 지표", 2)
+    rows = []
+    for m in (a, b):
+        for name, idx in (("이전", old), (label, last)):
+            got = [t[1] for i in idx for t in T[m][i]]
+            won_, lost = [x for x in got if x > 0], [x for x in got if x <= 0]
+            avg = lambda xs: format(int(round(sum(xs) / len(xs))), ",") if xs else "-"
+            rows.append([m, name, len(got), rate([x > 0 for x in got]), avg(won_), avg(lost), avg(got)])
+    table(["전략", "구간", "거래", "승률", "이익 평균(원)", "손실 평균(원)", "거래당(원)"], rows, [30, 10, 8, 11, 14, 14, 13])
+    doc.h("6.2 개인 반대 신호의 60분 적중률", 2)
+    if hits:
+        table(["구간", "신호 수", "적중률"], [[name, sum(len(hits[i]) for i in idx), rate([h for i in idx for h in hits[i]])]
+                                      for name, idx in (("이전", old), (label, last))], [40, 30, 30])
+        doc.note("거래와 무관하게 09:30~14:30의 30분 간격 신호를 지연을 반영해 검사했습니다.")
+    else:
+        doc.text("적중률 계산에 필요한 자료가 없습니다.")
+
     doc.h("7. 강건성 점검")
     doc.h("7.1 신뢰구간 (5일 블록 부트스트랩)", 2)
     rows = []
-    for name, v in [("A안", A), (a, S[a]), (b, S[b])]:
+    for name, v in [("A안", A), (a, S[a]), (b, S[b])] + ([("인버스 매일 보유", inv), ("A안 − 인버스 보유", [x - y for x, y in zip(A, inv)])] if inv else []):
         s = boot_sum(v, 2000)
         rows.append([name, f(sum(v)), f(pct(s, .025)), f(pct(s, .975))])
     table(["구성", "손익", "하위 2.5%", "상위 97.5%"], rows, [40, 20, 20, 20])
@@ -236,7 +347,50 @@ def make(path, info, cond):
     doc.h("7.2 표본 밖 확인 (앞 %d일 선택 → 뒤 %d일)" % (cut, n - cut), 2)
     doc.text("앞 구간에서 고른 구성은 %s + %s 이며, 뒤 구간 손익 %s만 / MDD %s만입니다." % (p, q, f(sum(later)), f(_mdd(later))))
 
+    doc.h("7.3 최고수익일 2일 제외", 2)
+    rows = []
+    for name, v in [("A안", A), (a, S[a]), (b, S[b])] + ([("인버스 매일 보유", inv)] if inv else []):
+        rest, top = _drop_best(v)
+        cut_ = sum(v) - sum(rest)
+        rows.append([name, f(sum(v)), f(sum(rest)), "%.0f%%" % (100 * cut_ / sum(v)) if sum(v) > 0 else "-",
+                     f(_mdd(rest)), ", ".join("%s (%s)" % (dates[i][5:], f(v[i])) for i in top) or "-"])
+    table(["구성", "전체 손익", "2일 제외", "2일 비중", "제외 후 MDD", "제외한 날(손익)"], rows, [28, 11, 11, 10, 12, 28])
+    doc.note("구성마다 자기 손익이 가장 큰 2일을 0으로 두고 계산했습니다. 표의 '2일제외' 열도 같은 기준입니다.")
+
+    doc.h("8. 매매옵션과 진입필터")
+    import solo_report                  # solo_report 가 이 모듈을 불러오므로 여기서 불러온다
+    for m in (a, b):
+        key, tag = meta[m]
+        doc.h("8.%d %s" % (1 if m == a else 2, m), 2)
+        judged = filters = None
+        # 옵션·필터 비교는 A안에 쓴 추격금지 설정 기준
+        use = tag if tag in ("ON", "OFF") else info["state"].get(key)
+        if not key.startswith("M:"):
+            try:
+                judged = gate.judge(replay(gate, res, folder, use == "ON") if use in ("ON", "OFF") else info["raw"], key)
+            except Exception:
+                traceback.print_exc()
+            try:
+                filters = solo_report.filter_rows(gate, res, dict(info, state=dict(info["state"], **{key: use})), key, dates, folder)
+            except Exception:
+                traceback.print_exc()
+        if judged and judged["rows"]:
+            table(["옵션 하나씩", "전반 차이", "중반 차이", "후반 차이", "판정"], [
+                ["%s=%s" % (r["name"], r["value"])] + [f((x - y) * k) for x, y in zip(r["on"], r["off"])]
+                + ["채택" if r.get("used") else "통과" if r["ok"] else "제외"] for r in judged["rows"]], [40, 15, 15, 15, 15])
+        else:
+            doc.text("옵션 판정 자료가 없습니다.")
+        if filters:
+            table(["필터 하나씩 전환", "손익", "MDD", "거래", "승률"], [
+                [t, f(sum(x) / 1e4), f(_mdd(x) / 1e4), len(ts), rate([z[2] > 0 for z in ts])] for t, x, ts in filters], [40, 15, 15, 15, 15])
+            doc.note("추격금지 %s 기준이며 매매옵션 적용 전 값입니다." % use)
+        else:
+            doc.text("필터 비교 자료가 없습니다.")
+
     doc.h("9. 손실 관리")
+    doc.h("9.1 운용기준 과거자료 백테스트", 2)
+    table(head, [row(name, v) for name, v in (("A안, 규칙 없음", A), ("A안, -3만 절반/-4만 중단", _guard(A)),
+                                             (a + " 단독", S[a]), (a + " 단독, 낙폭 기준", _guard(S[a])))], width)
     doc.h("9.2 앞으로 60일 모의 (A안)", 2)
     rnd, rows, mean = random.Random(1), [], sum(A) / n
     for name, keep in (("과거 유지", 1.0), ("절반", .5), ("1/4", .25), ("없음", 0.0)):
@@ -248,7 +402,25 @@ def make(path, info, cond):
                      "%.0f%%" % (sum(x <= -3 for x in lows) / 50), "%.0f%%" % (sum(x <= -4 for x in lows) / 50)])
     table(["우위 가정", "흑자 확률", "손익 중앙값", "하위 5%", "-3만 도달", "-4만 도달"], rows, [20, 16, 16, 16, 16, 16])
 
+    doc.h("10. 실행 계획")
+    total = peak = 0.0
+    for x in A:
+        total += x
+        peak = max(peak, total)
+    rows = [["고점 대비 낙폭(A안)", f(total - peak), "-3만 절반, -4만 중단"]]
+    if hits:
+        rows.append(["60분 적중률(최근 20일)", rate([h for day in hits[-20:] for h in day]), "55% 미만 증액 보류, 50% 미만 가상 운용"])
+    rows += [["%s 20일 손익" % m, f(sum(S[m][-20:])), "0 이하면 비중 축소 검토"] for m in (a, b)]
+    table(["점검 항목", "현재", "조치 기준"], rows, [40, 18, 42])
+    doc.li("", "시작 전에 추격금지, 진입 필터, 실시간 투자자 수급의 시각·값이 백테스트와 같은지 확인합니다.")
+    doc.li("", "20거래일 가상·소액 검증 동안 설정을 바꾸지 않고 신호 일치, 체결 지연, 슬리피지를 기록합니다.")
+
     doc.h("11. 한계")
+    try:
+        move = data["market"][-1]["close"] / data["market"][0]["prev_close"] - 1
+        doc.li("", "기간 중 지수는 %+.1f%% 움직였습니다. 다른 장세의 성과는 알 수 없습니다." % (move * 100))
+    except (KeyError, ZeroDivisionError):
+        pass
     doc.li("", "%d거래일 자료이며, A안은 같은 자료를 보고 고른 사후 값입니다." % n)
     doc.li("", "세금, 호가 잔량, 주문 실패, 장중 낙폭은 반영하지 않았습니다.")
     doc.li("", "과거 자료 분석이며 투자 자문이 아닙니다.")
