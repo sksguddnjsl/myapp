@@ -377,6 +377,70 @@ def chase(on_data, off_data, key):
     return _row(GATE_CHASE, "적용", on, off, ok, note)
 
 
+# ---- 최소보유 최적화 (조합4개의 4개 전략) ----
+def hold_judge(data, leg):
+    """전반·중반으로 후보를 고르고 후반까지 통과해야 채택(매매옵션과 같은 기준).
+    반환 (채택 분 또는 None=기본, [(분, 구간 손익, 판정)])."""
+    from strategies import HOLD_CHOICES, LEG_SPECS
+    off, gap = _base(data, leg), data["capital"] * MIN_GAIN
+    rows, best, top = [], None, None
+    for h in HOLD_CHOICES:
+        if h == LEG_SPECS[leg]["min_hold"]:
+            continue
+        key = "%s_h%d" % (leg, h)
+        if not any(key in data["recs"].get(d["date"], {}) for d in data["market"]):
+            continue
+        on, n = _base(data, key), list(map(len, _trades(data, key)))
+        rows.append((h, thirds(on), enough(n) and passes(on, off, gap)))
+        score = sum(thirds(on)[:2])
+        if enough(n, 2) and selects(on, off, gap) and (top is None or score > top):
+            best, top = h, score
+    if best is not None and not next(ok for h, _, ok in rows if h == best):
+        best = None                          # 후반 확인 실패: 다른 후보로 다시 고르지 않는다
+    return best, rows
+
+
+def with_hold(run):
+    """채택된 최소보유의 기록으로 바꾼 사본. 이미 바꾼 결과는 그대로 둔다."""
+    if "hold" in run:
+        return run
+    picks = {k: h for k in LEGS for h in [hold_judge(run, k)[0]] if h is not None}
+    if not picks:
+        return dict(run, hold={})
+    recs = {}
+    for d, day in run["recs"].items():
+        new = dict(day)
+        for leg, h in picks.items():
+            if leg in day and "%s_h%d" % (leg, h) in day:
+                new[leg] = day["%s_h%d" % (leg, h)]
+        if "s15" in new and all(k in new for k in LEGS):
+            tr = [[t[0], t[1], t[2], t[3] / 4, t[4] / 4] for k in LEGS for t in new[k].get("tr", [])]
+            new["s15"] = dict(tb._rec(tr, new["s15"]), turn=sum(new[k].get("turn", 0.0) for k in LEGS) / 4)
+        recs[d] = new
+    return _rows_from(dict(run, recs=recs, hold=picks), set(picks) | {"s15"})
+
+
+def _rows_from(run, changed):
+    """changed 전략의 순위표 행을 기록에서 다시 계산한다."""
+    recs = run["recs"]
+
+    def row(r):
+        if r["key"] not in changed:
+            return dict(r)
+        got = [(m["up"], recs[m["date"]][r["key"]]) for m in run["market"] if r["key"] in recs.get(m["date"], {})]
+        w = sum(x.get("wins", 0) for _, x in got)
+        n = w + sum(x.get("losses", 0) for _, x in got)
+        return dict(r, pnl=sum(x.get("pnl", 0.0) for _, x in got), trades=sum(x.get("trades", 0) for _, x in got),
+                    win=100.0 * w / n if n else None, up=sum(x.get("pnl", 0.0) for u, x in got if u),
+                    down=sum(x.get("pnl", 0.0) for u, x in got if not u))
+
+    out = dict(run)
+    for part in ("rows", "night_rows", "hidden_rows"):
+        if part in run:
+            out[part] = [row(r) for r in run[part]]
+    return out
+
+
 # ---- 앱·checks.py·봇 공통 채택 ----
 ADOPTED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adopted_options.json")
 
@@ -392,12 +456,15 @@ def tradable(key):
 
 def opts_for(run, saved=None, frozen=None):
     """{재현키: 적용 옵션}."""
+    run = with_hold(run)                 # 다른 옵션은 채택한 최소보유 위에서 판정한다
     keys = sorted({k for r in run["recs"].values() for k in r})
-    return {k: resolve(run, k, (saved or {}).get(k), frozen)[0] for k in keys if tradable(k)}
+    # 최소보유를 바꾼 전략의 채택은 고정값에 남기지 않는다(봇 파일은 기본 보유 기록으로 판정)
+    return {k: resolve(run, k, (saved or {}).get(k), None if k in run["hold"] else frozen)[0] for k in keys if tradable(k)}
 
 
 def apply_opts(run, opts):
-    """옵션을 적용한 사본(원본 유지). 조합4개는 레그에서 다시 만든다."""
+    """최소보유 채택값과 옵션을 적용한 사본(원본 유지). 조합4개는 레그에서 다시 만든다."""
+    run = with_hold(run)
     opts = {k: o for k, o in opts.items() if o != DEFAULT}
     if not opts:
         return dict(run)
@@ -420,22 +487,7 @@ def apply_opts(run, opts):
             tr = [[t[0], t[1], t[2], t[3] / 4, t[4] / 4] for k in LEGS for t in new[k].get("tr", [])]
             new["s15"] = dict(tb._rec(tr, new["s15"]), turn=sum(new[k].get("turn", 0.0) for k in LEGS) / 4)
         recs[d] = new
-    out = dict(run, recs=recs)
-
-    def row(r):
-        if r["key"] not in changed:
-            return dict(r)
-        got = [(m["up"], recs[m["date"]][r["key"]]) for m in run["market"] if r["key"] in recs.get(m["date"], {})]
-        w = sum(x.get("wins", 0) for _, x in got)
-        n = w + sum(x.get("losses", 0) for _, x in got)
-        return dict(r, pnl=sum(x.get("pnl", 0.0) for _, x in got), trades=sum(x.get("trades", 0) for _, x in got),
-                    win=100.0 * w / n if n else None, up=sum(x.get("pnl", 0.0) for u, x in got if u),
-                    down=sum(x.get("pnl", 0.0) for u, x in got if not u))
-
-    for part in ("rows", "night_rows", "hidden_rows"):
-        if part in run:
-            out[part] = [row(r) for r in run[part]]
-    return out
+    return _rows_from(dict(run, recs=recs), changed)
 
 
 def _read_adopted(path):
@@ -533,6 +585,17 @@ def sheets(on_data, off_data, amount):
     full = ["=== 옵션별 판정 (%s원 기준) ===" % format(amount, ","),
             "\t".join(["전략", "추격금지 조건", "옵션", "값"] + ["%s %s" % (p, s) for p in PERIODS for s in ("미적용", "적용", "차이")] + ["판정", "비고"])]
     num = lambda x: format(round(x), ",")
+    from strategies import LEG_SPECS
+    hold = ["=== 최소보유 판정 (%s원 기준, 조합4개의 4개 전략) · 채택값은 매매옵션 ON 일 때 적용 ===" % format(amount, ","),
+            "\t".join(["전략", "추격금지", "최소보유(분)"] + list(PERIODS) + ["판정"])]
+    for state, d in (("ON", on_data), ("OFF", off_data)):
+        for leg in LEGS if d else ():
+            best, got = hold_judge(d, leg)
+            base = LEG_SPECS[leg]["min_hold"]
+            for h, part, ok in [(base, thirds(_base(d, leg)), False)] + got:
+                mark = ("채택" if h == best or (best is None and h == base) else
+                        "기본" if h == base else "통과" if ok else "제외")
+                hold.append("\t".join([names.get(leg, leg), state, str(h)] + [num(v * amount / d["capital"]) for v in part] + [mark]))
 
     def add(name, state, r, k):
         cells = [num(x * k) for a, b in zip(r["off"], r["on"]) for x in (a, b, b - a)]
@@ -554,12 +617,12 @@ def sheets(on_data, off_data, amount):
         if not any(_trades(src, key)):
             pick.append("\t".join([name, state, "판정 불가(거래 기록 없음)"]))
             continue
-        j = judge(src, key)
+        j = judge(with_hold(src), key)
         k = amount / src["capital"]
         for r in j["rows"]:
             add(name, state, r, k)
         pick.append("\t".join([name, state, opt_label(j["opt"])] + [num(x * k) for a, b in zip(j["off"], j["on"]) for x in (a, b)]))
-    return [("채택설정", "\n".join(pick)), ("옵션판정", "\n".join(full))]
+    return [("채택설정", "\n".join(pick)), ("옵션판정", "\n".join(full)), ("최소보유", "\n".join(hold))]
 
 
 # ======================================================================
@@ -624,7 +687,8 @@ def run_all(*a, **k):
             finally:
                 _set_filters(common)
             for d, recs in res["recs"].items():
-                recs.update({x: v for x, v in other["recs"].get(d, {}).items() if x in keys})
+                recs.update({x: v for x, v in other["recs"].get(d, {}).items()
+                             if x in keys or ("_h" in x and x.split("_h")[0] in keys)})
             for part in ("rows", "night_rows"):
                 if part in res:
                     new = {r["key"]: r for r in other.get(part, []) if r["key"] in keys}
@@ -634,9 +698,53 @@ def run_all(*a, **k):
         return res
 
 
+FILTER_LABELS = ("개인·지수 동행", "합의 시 지수 역행", "채널 방향", "방향 일치", "다수결 65%", "볼린저 방향")
+
+
+def pick_filters(path, delay, slip, chase, cache_dir=None, progress=None, start=None, end=None, skip=()):
+    """전략마다 필터 6개를 하나씩 뒤집어 재현하고, 기준(전반·중반 선정, 후반 확인, 세 구간 흑자)을 통과한
+    것 중 개선이 가장 큰 하나를 고른다. 반환 ({전략키: 필터 6개}, [(전략 이름, 필터, 적용 여부)]). 설정은 바꾸지 않는다."""
+    say = progress or (lambda s: None)
+    with LOCK:
+        keep = common_filters()
+
+        def run(label, flags):
+            _set_filters(flags)
+            try:
+                return trading_bridge.run_all(path, progress=lambda m: say("%s · %s" % (label, m)), delay=delay,
+                                              slip=slip, cache_dir=cache_dir, chase=chase,
+                                              start=start or None, end=end or None)
+            finally:
+                _set_filters(keep)
+
+        base = run("최적화 1/7 기준", keep)
+        if len(base["market"]) < MIN_DAYS:
+            raise ValueError("거래일이 %d일 이상 있어야 최적화할 수 있습니다" % MIN_DAYS)
+        names = {r["key"]: r["name"] for r in base["rows"]}
+        keys = [k for k in names if tradable(k) and k not in skip]
+        gap = base["capital"] * MIN_GAIN
+        best = {}
+        for i in range(len(keep)):
+            flags = tuple(not v if j == i else v for j, v in enumerate(keep))
+            other = run("최적화 %d/7 %s" % (i + 2, FILTER_LABELS[i]), flags)
+            for k in keys:
+                if not any(k in other["recs"].get(d["date"], {}) for d in base["market"]):
+                    continue
+                off, on = _base(base, k), _base(dict(other, market=base["market"]), k)
+                n = list(map(len, _trades(dict(other, market=base["market"]), k)))
+                if not (enough(n) and selects(on, off, gap) and passes(on, off, gap)):
+                    continue
+                score = sum(thirds(on)[:2]) - sum(thirds(off)[:2])
+                if k not in best or score > best[k][0]:
+                    best[k] = (score, i, flags)
+    chosen = {k: v[2] for k, v in best.items()}
+    notes = [(names[k], FILTER_LABELS[i], flags[i]) for k, (_s, i, flags) in best.items()]
+    return chosen, notes
+
+
 def engine_variants():
-    from strategies import FILTER_KEYS      # 필터 비교 기록은 해당 레그 설정을 따른다
-    return FILTER_KEYS
+    from strategies import SIDE_KEYS        # 비교용 기록은 해당 레그 설정을 따른다
+    return SIDE_KEYS
 
 
 def auto_chase(path, delay, slip, cache_dir=None, progress=None, start=None, end=None):

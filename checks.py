@@ -240,7 +240,7 @@ v45 (2026-12-19): 공식 시가(D 매도가, 48일)·공식 종가(57일, 개장
 
 
     def check(title, REF, ref_pce=None):
-        core, pce_ok = True, True
+        same, pce_ok = True, True
         print("\n#####", title, "#####")
         ends = sorted(set(REF) | set(ref_pce or {}))
         for end in ends:
@@ -249,14 +249,14 @@ v45 (2026-12-19): 공식 시가(D 매도가, 48일)·공식 종가(57일, 개장
             for s, want in REF.get(end, {}).items():
                 v = round(res["summary"][s]["total"])
                 good = abs(v - want) <= TOL
-                core &= good
+                same &= good
                 print("%-5s 계산 %10s  기준 %10s  차이 %+d  %s" % (s, "{:,}".format(v), "{:,}".format(want), v - want, "OK" if good else "불일치"))
             if ref_pce and end in ref_pce:
                 v = round(res["summary"]["pce"]["total"]); want = ref_pce[end]
                 good = abs(v - want) <= max(500, abs(want) * 0.01)
                 pce_ok &= good
                 print("%-5s 계산 %10s  기준 %10s  차이 %+d  %s" % ("pce", "{:,}".format(v), "{:,}".format(want), v - want, "OK" if good else "불일치(별도 표시)"))
-        return core, pce_ok
+        return same, pce_ok
 
 
     def rules(v47):

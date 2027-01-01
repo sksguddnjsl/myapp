@@ -22,10 +22,23 @@ MAX_ENTRIES = 2
 B8B_LOSS_KRW = 15000
 _F = ("m5", "m7", "m11")
 
+SPEC_FILE, SPEC = "spec_by_key.json", {}     # 전략별 수동 설정 {키: {항목: 값}}
+LEG_ITEMS = ("min_hold", "loss_bp")
+
+def load_spec(folder):
+    SPEC.clear()
+    try:
+        with open(os.path.join(folder, SPEC_FILE), encoding="utf-8") as f:
+            SPEC.update(json.load(f))
+    except (OSError, TypeError, ValueError):
+        pass
+    return SPEC
+
 def _limit(key, tr):
+    limit = SPEC.get(key, {}).get("max_entries", MAX_ENTRIES)
     out, entries = [], set()
     for t in sorted(tr, key=lambda t: t[1]):
-        if t[1] not in entries and len(entries) >= MAX_ENTRIES:
+        if t[1] not in entries and len(entries) >= limit:
             continue
         if key == "b8b" and sum(x[4] for x in out if x[2] <= t[1]) <= -B8B_LOSS_KRW:
             continue          # 신규 진입만 막는다
@@ -227,6 +240,21 @@ def _speed_up(m):
         _sig[k] = pickle.dumps(hist, -1)
         return hist
 
+    v_slots, lost = m._v_slots, m._cn_lost_today
+
+    def day_slots(vid, interval_min=None, first_eval=None):
+        # 재현 중에는 개장 순연을 '오늘'이 아니라 재현하는 날짜로 정한다(1/4에 계산해도 과거 날짜는 09:50 시작).
+        if _day[0] is None:
+            return v_slots(vid, interval_min, first_eval)
+        sp = m.V_VARIANTS[vid]
+        step = max(int(sp["interval"] if interval_min is None else interval_min), 1) * 60
+        first = secs(first_eval or sp["first_eval"]) + m._open_shift_sec(_day[0])
+        return list(range(first, secs(sp["last_eval"]) + 1, step))
+
+    def day_lost(vid):                   # 재현은 실매매 원장의 당일 손실을 보지 않는다
+        return False if _day[0] is not None else lost(vid)
+
+    m._v_slots, m._cn_lost_today = day_slots, day_lost
     m._secs, m._a8_grid, m._g_gap_and_grid, m._rb_sub_hist = secs, fast_grid, fast_gap, shown_sub
     m._rb_mark_ratio_stale = fast_mark
 
@@ -268,12 +296,13 @@ _day = [None]            # 지금 재현 중인 날짜
 _chase = [False]         # 추격금지: 지수가 당일 첫 값 +1% 이상이면 KODEX200 신규매수 안 함
 CHASE_BP = 100.0
 
-_flt = [()]              # 화면에서 켠 필터 ("ch", "dir", "vote")
+_flt = [()]              # 화면에서 켠 필터 ("ch", "dir", "vote", "bb")
 _own = [False]           # 조합4개 레그는 _s15_hist 안에서 직접 적용(공통 적용 건너뜀)
 _states = {}
 
 def _screen_filters():
-    return tuple(n for n, on in (("ch", core.FILTER_CH), ("dir", core.FILTER_DIR), ("vote", core.FILTER_VOTE)) if on)
+    return tuple(n for n, on in (("ch", core.FILTER_CH), ("dir", core.FILTER_DIR), ("vote", core.FILTER_VOTE),
+                                ("bb", core.FILTER_BB)) if on)
 
 def _channel_at(m, points, sec):
     """sec 까지 마감된 3분봉의 (채널 방향, 볼린저 방향)."""
@@ -448,7 +477,7 @@ def _flow_forced(m, points, sec):
     finally:
         m.FILTER_FLOW_SAME = keep
 
-def _s15_hist(m, leg, bd, halts, points, tss, flt=None):
+def _s15_hist(m, leg, bd, halts, points, tss, flt=None, hold=None):
     """조합4개 레그 1개의 하루 방향 변경 목록(strategy15.py 규칙, 최소보유·손절 포함)."""
     S, spec = m.S15, m.S15.LEG_SPECS[leg]
     pos, entry_t, entry_px, realized, hist = 0, None, None, 0.0, []
@@ -481,7 +510,7 @@ def _s15_hist(m, leg, bd, halts, points, tss, flt=None):
         blocked = flow_on and tgt and tgt != pos and _flow_forced(m, points, sec)
         if blocked:
             tgt = 0
-        if tgt is None or not S.allowed_change(pos, tgt, t, entry_t, spec["min_hold"]):
+        if tgt is None or not S.allowed_change(pos, tgt, t, entry_t, spec["min_hold"] if hold is None else hold):
             continue
         new_px = m._s15_px(bd, tgt, t) if tgt else None
         if tgt and not new_px:
@@ -544,6 +573,9 @@ def _file_strategies(m, raw_points, points, tss, halts, prev_idx, prev_s15):
             for leg in m.S15.LEG_KEYS:                                      # 레그별 필터 비교
                 for v, (_name, flt) in strategies.FILTER_VARIANTS.items():
                     out[leg + "_" + v] = m._rb_rec(trades(_s15_hist(m, leg, bd, halts, points, tss, flt)))
+                for h in strategies.HOLD_CHOICES:                           # 최소보유 후보(화면 필터 그대로)
+                    if "%s_h%d" % (leg, h) in strategies.HOLD_KEYS:      # 비교 후보는 코드 기본값 기준
+                        out["%s_h%d" % (leg, h)] = m._rb_rec(trades(_s15_hist(m, leg, bd, halts, points, tss, hold=h)))
         finally:                    # 오류가 나도 다른 전략의 필터가 꺼진 채 남지 않게
             _own[0] = False
         if m.AM_AVAILABLE:
@@ -584,14 +616,21 @@ def _append_store(path, key, value):
     except OSError:
         pass
 
+STARTS_MAX, FULL_MAX = 3, 3000       # 구간 계산 저장분은 최근 시작일 3개만, 전체 구간은 3000일(약 12년)까지
+
 def _trim_store(path, code, store, records, used):
-    """예전 코드로 만든 기록(다시 쓸 일 없음)이나 중복이 쌓였을 때만 파일을 새로 쓴다."""
+    """예전 코드 기록·중복·오래된 구간 계산분이 쌓였을 때만 파일을 새로 쓴다.
+    전체 구간 저장분은 구간 계산(「후반」 등)이 아무리 쌓여도 지우지 않는다."""
     keep = [k for k in store if k[0] == code]
-    if len(keep) == len(store) and records <= len(store) + 100 and len(store) <= 1500:
+    start = lambda k: k[1].partition("start:")[2]
+    full = [k for k in keep if not start(k)]
+    starts = list(dict.fromkeys(start(k) for k in keep if start(k)))     # 저장된 순서
+    now = {start(k) for k in used if start(k)}
+    recent = now | set([x for x in starts if x not in now][::-1][:max(0, STARTS_MAX - len(now))])
+    kept = set(full[-FULL_MAX:]) | {k for k in keep if start(k) in recent} | used
+    keep = [k for k in keep if k in kept]
+    if len(keep) == len(store) and records <= len(store) + 100:
         return
-    if len(keep) > 1500:
-        newest = set(keep[-1000:]) | used
-        keep = [k for k in keep if k in newest]
     try:
         with open(path + ".tmp", "wb") as f:
             for k in keep:
@@ -635,6 +674,13 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False, s
     store_dir = cache_dir or here
     cache_path = os.path.join(store_dir, "replay.d%ds%d%s%s.trading_cache.pkl" % (delay, slip, "c" if chase else "",
                               "f%d%d" % (core.FILTER_FLOW_SAME, core.FILTER_CONS_IDX) + "".join(_screen_filters())))
+    load_spec(cache_dir or here)
+    manual = {k: {n: v[n] for n in LEG_ITEMS if n in v} for k, v in SPEC.items() if k in m.S15.LEG_SPECS}
+    manual = {k: v for k, v in manual.items() if v}
+    if manual:                   # 수동 설정은 저장분 파일을 따로 쓴다(기본값 결과와 섞이지 않게)
+        tag = hashlib.md5(json.dumps(manual, sort_keys=True).encode()).hexdigest()[:6]
+        cache_path = cache_path.replace(".trading_cache.pkl", "-%s.trading_cache.pkl" % tag)
+    original = {k: dict(m.S15.LEG_SPECS[k]) for k in manual}
     try:
         if not any(n.endswith(".trading_cache.pkl") for n in os.listdir(store_dir)):
             _sig.clear()                     # 저장분을 지웠으면(초기화) 메모리의 신호도 버리고 처음부터
@@ -656,14 +702,20 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False, s
     for d in order:
         if d < m.RB_DATA_START:
             chain.update(repr(data[d]).encode())
-    if replay[0] != dates[0]:        # 중간부터 시작하면 앞날 상태가 달라지므로 전체 계산의 저장분과 섞지 않는다
-        chain.update(("start:" + replay[0]).encode())
+    for d in dates:                  # 구간 앞 날짜도 신호(β·전일 지수)에 쓰이므로 자료 지문에 넣는다
+        if d < replay[0]:
+            chain.update((d + repr(data[d]) + repr(_etf_close.get(d))).encode())
+    # 중간부터 시작하면 앞날 상태(CB3 선정·전일 손실)가 달라지므로 하루 결과는 전체 계산의 저장분과 섞지 않는다
+    part = "" if replay[0] == dates[0] else "start:" + replay[0]
     try:
+        for k, v in manual.items():
+            m.S15.LEG_SPECS[k].update(v)
         for i, ds in enumerate(replay):
             say("매매전략 재현 %d/%d (%s)" % (i + 1, len(replay), ds))
             chain.update((ds + repr(data[ds]) + repr(_etf_close.get(ds))).encode())
             _day[0] = ds
-            stamp = (code, chain.hexdigest())
+            seen = chain.hexdigest()             # 그날까지의 자료 지문
+            stamp = (code, seen + part)
             keys.add(stamp)
             hit = cache.get(stamp)
             if hit and not hit[4]:                                       # 오류난 날은 다시 계산
@@ -672,7 +724,7 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False, s
                 errors.update(err); used += 1
                 continue
             day_err = {}
-            _sig_day[0] = stamp
+            _sig_day[0] = (code, seen)           # 신호는 시작일과 무관 -> 전체 계산과 구간 계산이 같이 쓴다
             _memo.clear()
             _say[:] = [say, "매매전략 재현 %d/%d (%s)" % (i + 1, len(replay), ds), 0]
             out = m._rb_replay_day(ds, (days, mkt, sel))
@@ -728,13 +780,15 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False, s
         _flt[0], _own[0] = (), False
         _states.clear()
         restore()
+        for k, v in original.items():
+            m.S15.LEG_SPECS[k].update(v)
     for k in _no_x_data(m, data):          # X 자료가 없는 전략은 중립 처리된 값이라 순위에서 뺀다
         for r in days.values():
             r.pop(k, None)
     bad = set(errors)               # 일부 날짜라도 오류가 난 전략은 그날 0원이 되므로 순위에서 뺀다
     if "s15/amom" in bad:
-        bad |= set(m.S15.LEG_KEYS) | {"s15", "s15m", "amom", "amom_a1"} | set(strategies.FILTER_KEYS)
-    bad |= {k for k in strategies.FILTER_KEYS if k.split("_")[0] in bad}
+        bad |= set(m.S15.LEG_KEYS) | {"s15", "s15m", "amom", "amom_a1"} | set(strategies.SIDE_KEYS)
+    bad |= {k for k in strategies.SIDE_KEYS if k.split("_")[0] in bad}
     if bad & set(m.S15.LEG_KEYS):
         bad.add("s15")
     for r in days.values():
@@ -747,7 +801,7 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False, s
     market = _market(data, days)
     ups = {d["date"]: d["up"] for d in market}       # 상승·하락일 = 지수 종가 vs 전일 종가(상세분석과 같은 기준)
     rows = []
-    for key in sorted({k for r in days.values() for k in r} - set(strategies.FILTER_KEYS)):
+    for key in sorted({k for r in days.values() for k in r} - set(strategies.SIDE_KEYS)):
         st = m._rb_period_stats(rb, key)
         a = st["all"]
         rows.append({"key": key, "name": FILE_NAMES.get(key) or BASIC.get(key) or m.SWV_LABELS.get(key) or key, "pnl": a["pnl"],

@@ -763,7 +763,7 @@ def pick_build(app, ui):
         root.add_widget(ui["make_table"](head, rows, widths, red_rows=picked, bold_rows=picked,
                                           fit=Window.width - dp(32), on_row=on_row))
 
-    def save(a, data, k):
+    def save(a, data, k, single=None):
         """분석·전수탐색이 오래 걸려 별도 스레드에서 만들고, 저장은 화면 스레드에서 한다."""
         from kivy.clock import Clock
         from kivy.uix.popup import Popup
@@ -771,8 +771,11 @@ def pick_build(app, ui):
         popup = Popup(title="레포트 작성 중", content=wrap("통계 검정과 필터 검증까지 계산합니다. 몇 분 걸릴 수 있습니다.", 13, (1, 1, 1, 1)),
                       size_hint=(0.9, 0.3), auto_dismiss=False)
         popup.open()
-        name = "전략_랭킹_점검_레포트_%s.docx" % datetime.now().strftime("%Y-%m-%d_%H%M")
+        name = "전략_상세분석_리포트_%s.docx" % datetime.now().strftime("%Y-%m-%d_%H%M")
         temp = os.path.join(app.user_data_dir, "report.docx")
+        if single:
+            title = single[1].replace("/", "_").replace(" ", "")
+            name = "%s_종합레포트_%s.docx" % (title, datetime.now().strftime("%Y-%m-%d_%H%M"))
 
         def finish(err):
             popup.dismiss()
@@ -800,14 +803,49 @@ def pick_build(app, ui):
                     dates[0], dates[-1][5:], len(dates), res.get("delay", "-"), res.get("slip", "-"),
                     report_docx.FEE_TEXT, res.get("source", "-"))
                 full = dict(data, rows=data["rows"] + data.get("night_rows", []) + data.get("hidden_rows", []), chase=bool(res.get("chase")))
-                report_rank.rank_make(temp, full, other, res.get("px") or {}, amount, cond,
-                                 src_path=res.get("path"), cache_dir=app.user_data_dir)
+                if single:
+                    import solo_report
+                    judged = None
+                    try:
+                        judged = unified.judge(app._raw(app.trade_full), single[0])
+                    except Exception:
+                        traceback.print_exc()
+                    filters = None
+                    try:
+                        filters = solo_report.filter_rows(unified, res, single[0], dates, app.user_data_dir)
+                    except Exception:
+                        traceback.print_exc()
+                    solo_report.make(temp, full, other, cond, single[0], judged, filters)
+                else:
+                    import plan_report
+                    plan_report.make(temp, full, other, cond)
             except BaseException as e:
                 traceback.print_exc()
                 err = "%s: %s" % (type(e).__name__, e)
             Clock.schedule_once(lambda dt: finish(err))
 
         keep_awake.Thread(target=work, daemon=True).start()
+
+    def choose(data, k):
+        """전략을 고르면 그 전략의 종합레포트를 만든다."""
+        from kivy.uix.popup import Popup
+        from kivy.uix.scrollview import ScrollView
+        box = ui["BoxLayout"](orientation="vertical", size_hint_y=None, spacing=dp(6))
+        box.bind(minimum_height=box.setter("height"))
+        view = ScrollView(do_scroll_x=False)
+        view.add_widget(box)
+        popup = Popup(title="Report", content=view, size_hint=(0.92, 0.85))
+
+        def go(key, label):
+            popup.dismiss()
+            save(None, data, k, (key, label))
+
+        for r in data["rows"] + data.get("hidden_rows", []):
+            line = ui["BoxLayout"](size_hint_y=None, height=dp(44))
+            label = r.get("name") or r["key"]
+            button(line, label, ui["C_BTN"], lambda key=r["key"], label=label: go(key, label))
+            box.add_widget(line)
+        popup.open()
 
     def draw():
         root.clear_widgets()
@@ -825,6 +863,7 @@ def pick_build(app, ui):
         k = app.trade_amount / data["capital"]
         a = pick_analyze(data, k, state["top"])
         button(bar, "선정 레포트 저장", ui["C_BLUE"], lambda: save(a, data, k), size_hint_x=2)
+        button(bar, "개별 레포트", ui["C_BLUE"], lambda: choose(data, k), size_hint_x=2)
         root.add_widget(text("최고 전략", 14, ui["C_GOLD"], bold=True, h=24))
         root.add_widget(wrap(conclusion(a), 14, ui["C_TEXT"]))
         keys = [a["keys"].get(base(m), "") for m in a["members"]]

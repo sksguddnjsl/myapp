@@ -196,6 +196,10 @@ FILTER_VARIANTS = {                      # 키: (표시 이름, 적용 필터)
 }
 FILTER_KEYS = tuple(leg + "_" + v for leg in LEG_KEYS for v in FILTER_VARIANTS)     # 재현 기록 키
 
+HOLD_CHOICES = (0, 30, 60, 90, 120)      # 최소보유(분) 최적화 후보. 기본값은 LEG_SPECS 의 min_hold
+HOLD_KEYS = tuple("%s_h%d" % (leg, h) for leg in LEG_KEYS for h in HOLD_CHOICES if h != LEG_SPECS[leg]["min_hold"])
+SIDE_KEYS = FILTER_KEYS + HOLD_KEYS      # 비교용 기록(순위·합계에서 뺀다)
+
 
 def channel_states(secs: list, prices: list):
     """당일 표본 -> (3분봉 마감 시각, 채널 방향, 볼린저 방향). 방향은 반대 돌파 전까지 유지, 돌파 전은 0."""

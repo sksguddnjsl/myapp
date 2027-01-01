@@ -1178,11 +1178,11 @@ def rank_make(path, data, other, px, amount, cond, src_path=None, cache_dir=None
     mix = lambda g: [mean(x) for x in zip(*(S[m] for m in g))]
 
     # 조합: 수익 상위 2 -> 손익/MDD 가 가장 좋아지는 전략을 하나씩 추가
-    core = []
+    picks = []
     for m in single:
-        if len(core) < 2 and not clash(m, core):
-            core.append(m)
-    groups = [list(core)]
+        if len(picks) < 2 and not clash(m, picks):
+            picks.append(m)
+    groups = [list(picks)]
     for _ in range(2):
         g = groups[-1]
         cand = [m for m in single[:40] if not clash(m, g)]
@@ -1609,7 +1609,9 @@ def strategies(doc, data, states, k, trades=True, every=False):
     total = {key: sum(p for p, _ in daily(data, key, op.DEFAULT, k) or []) for key in rows}
     count = len(rows)
     rows = {key: rows[key] for key in sorted(rows, key=lambda x: -total[x]) if every or total[key] > 0}
-    doc.h("부록 B. %s 전략 상세분석 (%d개 / 전체 %d개)" % ("전체" if every else "흑자", len(rows), count))
+    if every:                  # 엑셀 저장: 손익 상위 30개만(용량·시간 절약)
+        rows = dict(list(rows.items())[:30])
+    doc.h("부록 B. %s 전략 상세분석 (%d개 / 전체 %d개)" % ("상위" if every else "흑자", len(rows), count))
     doc.note("금액 단위 원. 모든 옵션 ON = %s. '-' 는 해당 재현 기록이 없음." %
              ", ".join("%s %s" % (n, v) for (n, _), v in zip(op.GRID, ALL_ON) if v != "양방향"))
     for key, name in rows.items():
@@ -1810,7 +1812,8 @@ def _detail_fill(ws, title, text, cell):
 
 # 필터 ON/OFF 비교: (열 이름, 켜는 필터)
 FILTER_CASES = (("모두 OFF", ()), ("1.채널", ("CH",)), ("2.방향일치", ("DIR",)), ("3.동행", ("FLOW_SAME",)),
-                ("4.다수결", ("VOTE",)), ("1~4 모두", ("CH", "DIR", "FLOW_SAME", "VOTE")))
+                ("4.다수결", ("VOTE",)), ("1~4 모두", ("CH", "DIR", "FLOW_SAME", "VOTE")),
+                ("5.볼린저", ("BB",)), ("1~5 모두", ("CH", "DIR", "FLOW_SAME", "VOTE", "BB")))
 
 
 def filter_sheets(runs, amount, start=None, end=None):

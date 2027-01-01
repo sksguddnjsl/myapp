@@ -32,6 +32,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import threading
 import keep_awake
+import backup
 import traceback
 import zipfile
 from datetime import date, datetime
@@ -1026,6 +1027,9 @@ def combo_data(data, keys, amount, capital):
     return {"market": data["market"], "recs": recs, "capital": amount}
 
 
+EXCEL_TOP = 30          # 엑셀의 전략별 상세는 손익 상위만(용량·시간 절약)
+
+
 def detail_report(data, amount):
     """상세분석 화면의 자료: 시장, 전략별 설명·설정·옵션 최적화·월별 성과·거래 내역(숨긴 전략 포함)."""
     import analysis as trading_opt
@@ -1034,7 +1038,10 @@ def detail_report(data, amount):
     out = ["=== 전략 상세자료 (%s원 기준) ===" % "{:,}".format(amount), "", "[시장]", "날짜\t구분\t지수등락\t장중반등"]
     pct = lambda d, key: "%.2f%%" % (d[key] * 100) if key in d else "-"
     out += ["\t".join((d["date"], "상승" if d["up"] else "하락", pct(d, "chg"), pct(d, "rebound"))) for d in data["market"]]
-    for row in data["rows"] + data.get("hidden_rows", []):
+    rows = data["rows"] + data.get("hidden_rows", [])
+    gain = lambda r: sum((data["recs"].get(d["date"], {}).get(r["key"]) or {}).get("pnl", 0.0) for d in data["market"])
+    out += ["", "전략별 상세는 손익 상위 %d개만 기록 (전체 %d개)" % (min(EXCEL_TOP, len(rows)), len(rows))]
+    for row in sorted(rows, key=gain, reverse=True)[:EXCEL_TOP]:
         key = row["key"]
         out += ["", "#### %s" % row["name"]]
         try:
@@ -1342,6 +1349,13 @@ class BacktestApp(App):
         self.pick_btn = _btn("파일 변경 / 선택", C_BTN, radius=10, bold=True, size_hint_y=None, height=dp(44))
         self.pick_btn.bind(on_release=self.pick_file)
         card.add_widget(self.pick_btn)
+        keep_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        for label, fn in (("빠른 엑셀저장", self.copy_quick), ("저장분 백업", self.backup_now),
+                          ("저장분 불러오기", self.pick_backup)):
+            b = _btn(label, C_BTN, radius=10, font_size=sp(13))
+            b.bind(on_release=fn)
+            keep_row.add_widget(b)
+        card.add_widget(keep_row)
         root.add_widget(card)
 
         root.add_widget(_text("백테스트 전략 선택", 15, C_GOLD, h=26, bold=True))
@@ -1554,6 +1568,10 @@ class BacktestApp(App):
         self.trade_fail = _column(spacing=8)         # 실패했을 때만 채워짐
         root.add_widget(self.trade_fail)
 
+        self.best_btn = _btn("최적화 (전 조건 검토 후 적용)", C_BTN, radius=10, font_size=sp(13), bold=True,
+                             size_hint_y=None, height=dp(44))
+        self.best_btn.bind(on_release=self.optimize_all)
+        root.add_widget(self.best_btn)
         self.trade_body = _column(spacing=8)
         root.add_widget(self.trade_body)
         self.trade_run = RunButton(text="실행", bold=True, font_size=sp(14))   # 하단 바에 배치
@@ -1573,8 +1591,8 @@ class BacktestApp(App):
         out, day = [], os.path.join(HERE, "day")
         if os.path.isdir(day) and any(n.startswith("intraday_similarity_history_") for n in os.listdir(day)):
             out.append(day)
-        for p in (self._load_last(), os.path.join(HERE, "통합_일별자료.xlsx")):
-            if p and os.path.exists(p) and p not in out:
+        for p in (self.path, self._load_last(), os.path.join(HERE, "통합_일별자료.xlsx")):
+            if p and os.path.isfile(p) and p not in out:
                 out.append(p)
         return out
 
@@ -1606,9 +1624,85 @@ class BacktestApp(App):
         start, end = self._run_range()
 
         def work():
+            nonlocal start, end
+            if self.preset and not self.dates_full:      # 파일만 고른 직후에는 최근 달 날짜만 알고 있다
+                try:
+                    raw = core.load_cached(main_path, cache_dir=self.user_data_dir, progress=say)
+                    self.avail_dates, self.dates_full = sorted(raw), True
+                    start, end = split_range(self.avail_dates, self.preset)
+                except Exception:
+                    traceback.print_exc()
             res, err, _used = self._compute_trading(paths, main_path, delay, slip, chase, say, per=True,
                                                     start=start, end=end)
             Clock.schedule_once(lambda dt: self._done_trading(res, err))
+
+        keep_awake.Thread(target=work, daemon=True).start()
+
+    def optimize_all(self, *_):
+        """전략별 필터를 검토해 통과한 것을 저장한 뒤, 매매옵션을 켜고 실행(추격금지·최소보유·매매옵션 적용)."""
+        if self.run_btn.disabled or self.trade_run.disabled:
+            self._notice("계산이 끝난 뒤 눌러 주세요.")
+            return
+        if not self._commit_range(1):
+            return
+        paths, main_path = self._trade_paths(), self.path
+        if not paths:
+            self._notice("파일이 없습니다. 메인화면에서 파일을 선택하세요")
+            return
+        delay, slip = (min(limit, max(0, int(self.cap_in[k].text or 1)))
+                       for k, limit in (("delay", 20), ("slip", 10)))
+        chase, (start, end) = self.chase, self._run_range()
+        self.run_btn.disabled = self.trade_run.disabled = self.best_btn.disabled = True
+
+        def say(text):
+            Clock.schedule_once(lambda dt: setattr(self.trade_msg, "text", text))
+
+        def done(got, err):
+            self.run_btn.disabled = self.trade_run.disabled = self.best_btn.disabled = False
+            if err or got is None:
+                self.trade_msg.text = "최적화 실패: %s" % (err or "사용할 자료가 없습니다")
+                self._notice(self.trade_msg.text)
+                return
+            import analysis as gate
+            chosen, notes = got
+            gate.BY_KEY.clear()
+            gate.BY_KEY.update(chosen)
+            self._save_own_filters()
+            kept, self._kept_badges = self._kept_badges if hasattr(self, "_kept_badges") else None, []
+            if not self.opt_chip.active:
+                self.opt_chip.state = "down"
+            self._kept_badges = kept
+            self._run_trading()
+            lines = ["%s: %s %s" % (n, f, "적용" if on else "해제") for n, f, on in notes]
+            from kivy.uix.popup import Popup
+            text = ("전략별 필터 %d개를 바꿨습니다.\n%s" % (len(lines), "\n".join(lines[:12]))
+                    if lines else "기준을 통과한 필터 변경이 없어 공통 설정을 씁니다.")
+            if len(lines) > 12:
+                text += "\n외 %d개" % (len(lines) - 12)
+            text += "\n추격금지·최소보유·매매옵션은 이어지는 실행에서 적용합니다."
+            Popup(title="최적화", content=_wrap(text, 12, (1, 1, 1, 1)), size_hint=(0.9, 0.7)).open()
+
+        def work():
+            nonlocal start, end
+            got, err = None, None
+            try:
+                import analysis as gate
+                if self.preset and not self.dates_full:
+                    raw = core.load_cached(main_path, cache_dir=self.user_data_dir, progress=say)
+                    self.avail_dates, self.dates_full = sorted(raw), True
+                    start, end = split_range(self.avail_dates, self.preset)
+                for path in paths:
+                    try:
+                        got = gate.pick_filters(path, delay, slip, chase, cache_dir=self.user_data_dir,
+                                                progress=say, start=start, end=end, skip=CHASE_COMBINED)
+                        break
+                    except ValueError as e:
+                        if "재현할 날짜" not in str(e):
+                            raise
+            except Exception as e:
+                traceback.print_exc()
+                err = "%s" % e
+            Clock.schedule_once(lambda dt: done(got, err))
 
         keep_awake.Thread(target=work, daemon=True).start()
 
@@ -1639,8 +1733,8 @@ class BacktestApp(App):
                             res[part] = [dict(r) for r in on[part]]
                     off_keys = {k for k in self.chase_off if not k.startswith("M:")} if per else set()
                     used, err = path, None
-                    from strategies import FILTER_KEYS          # 필터 비교 기록은 해당 레그의 추격금지 설정을 따른다
-                    off_keys |= {k for k in FILTER_KEYS if k.split("_")[0] in off_keys}
+                    from strategies import SIDE_KEYS            # 비교용 기록은 해당 레그의 추격금지 설정을 따른다
+                    off_keys |= {k for k in SIDE_KEYS if k.split("_")[0] in off_keys}
                     if off_keys:          # 해제한 전략만 추격금지 없이 재현한 값으로 바꾼다
                         free = runs[False]
                         for d, recs in res["recs"].items():
@@ -2269,7 +2363,7 @@ class BacktestApp(App):
         names = ("FILTER_FLOW_SAME", "FILTER_CONS_IDX", "FILTER_CH", "FILTER_DIR", "FILTER_VOTE", "FILTER_BB")
         import analysis as gate
         own = tuple(sorted((k, v) for k, v in gate.BY_KEY.items() if v != gate.common_filters()))
-        return tuple(getattr(core, n) for n in names) + (self.opt_chip.active, own)
+        return tuple(getattr(core, n) for n in names) + (self.opt_chip.active, own, json.dumps(self._spec(), sort_keys=True))
 
     def _is_stale(self):
         return bool(self.trade_res) and self._settings_sig() != getattr(self, "_run_sig", None)
@@ -2365,6 +2459,37 @@ class BacktestApp(App):
         if not busy:
             self._show_frozen()          # 실행에서 새로 고정된 값 반영
 
+    def _spec(self):
+        """전략별 수동 설정."""
+        import trading_bridge
+        return dict(trading_bridge.load_spec(self.user_data_dir))
+
+    def _cycle_spec(self, key, field, choices):
+        import trading_bridge
+        if self.run_btn.disabled or self.trade_run.disabled:
+            self._notice("계산이 끝난 뒤 바꿔 주세요.")
+            return
+        data = self._spec()
+        mine = data.setdefault(key, {})
+        now = mine.get(field)
+        new = choices[(choices.index(now) + 1) % len(choices) if now in choices else 0]
+        if new is None:
+            mine.pop(field, None)
+        else:
+            mine[field] = new
+        if not mine:
+            data.pop(key)
+        try:
+            with open(os.path.join(self.user_data_dir, trading_bridge.SPEC_FILE), "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        except Exception as e:
+            traceback.print_exc()
+            self._notice("설정 저장 실패: %s" % e)
+            return
+        self._mark_stale()
+        self._detail_redraw()
+        self._notice("저장했습니다. 전체전략을 다시 실행하면 손익에 반영됩니다.")
+
     def _opts_file(self):
         return os.path.join(self.user_data_dir, "detail_opts.json")
 
@@ -2422,9 +2547,23 @@ class BacktestApp(App):
             card.add_widget(g)
             return g
 
-        grid = new_grid("전략 설정 · 코드 기본값 (변경 불가, 파란 버튼 = 적용)", 4)
+        grid = new_grid("전략 설정 (흰 글씨는 누르면 값 변경, 파란 버튼 = 적용)", 4)
+        legs = ("s15a", "s15b", "s15c", "s15d")
+        edit = {}                  # 눌러서 바꿀 수 있는 항목: 이름 -> (저장 이름, 후보. None = 코드 기본값)
+        if key in legs:
+            edit["최소 보유(분)"] = ("min_hold", (None, 0, 30, 60, 90, 120))
+            edit["손절(bp)"] = ("loss_bp", (None, 0, 100, 150, 200, 300))
+        if not key.startswith(("sw", "M:")) and key != "s15":
+            edit["하루 매수"] = ("max_entries", (None, 1, 3, 4))
+        mine = self._spec().get(key, {})
         for label, value in items:
-            grid.add_widget(button(label if value is None else "%s\n%s" % (label, value), value is not None))
+            field, choices = edit.get(label, (None, None))
+            if field in mine:
+                value = "%s%s\n수동" % (mine[field], "회" if field == "max_entries" else "")
+            w = button(label if value is None else "%s\n%s" % (label, value), value is not None, field is not None)
+            if field:
+                w.bind(on_release=lambda _w, f=field, c=choices: self._cycle_spec(key, f, c))
+            grid.add_widget(w)
         if notes:
             card.add_widget(_wrap("\n".join(notes), 11, C_TEXT))
         self._filter_buttons(card, key, lambda: self._fill_trade(key, name, best, False, opt, chase))
@@ -2507,6 +2646,7 @@ class BacktestApp(App):
         if key in ("s15", "s15a", "s15b", "s15c", "s15d"):
             self._add_filter_compare(body, data, key, name)
         body.add_widget(pick)
+        body.add_widget(self._section5_button(key, name))
         body.add_widget(card)
 
         box = _column(spacing=10)
@@ -2529,6 +2669,17 @@ class BacktestApp(App):
         body.add_widget(_wrap("최근 날짜부터. 날짜를 누르면 거래 내역", 11, C_MUTED))
         body.add_widget(make_table(["날짜", "지수", "거래", "손익", "누적"], rows, [56, 62, 40, 84, 90], fit=fit,
                                    on_row=lambda j: self._day_trades(res["dates"][order[j]], trades[order[j]])))
+
+    def _section5_button(self, key, name):
+        b = _btn("권장매매 분석 (레포트 5장)", C_BLUE, radius=10, font_size=sp(12), size_hint_y=None, height=dp(44))
+        b.color = C_ON
+
+        def go(*_):
+            import section5
+            section5.show(self, key, name, {"column": _column, "wrap": _wrap, "text": _text, "table": make_table, "btn": _btn,
+                                            "font": FONT, "text_color": C_TEXT, "head_color": C_GOLD, "button_color": C_BTN})
+        b.bind(on_release=go)
+        return b
 
     def _chase_key(self, key):
         """메인 전략과 봇 전략은 같은 설정을 쓴다."""
@@ -2586,8 +2737,8 @@ class BacktestApp(App):
         if not (self.opt_chip.active and self.chase and delay == 1 and slip == 1 and True in runs and False in runs):
             return "봇 파일 유지 (매매옵션·추격금지 ON, 지연 1분·1틱일 때만 갱신)"
         import analysis as gate
-        if core.FILTER_CH or core.FILTER_DIR or core.FILTER_VOTE or core.FILTER_BB or gate.BY_KEY:     # 봇에 없는 설정
-            return "봇 파일 유지 (채널·방향 일치·다수결·볼린저 필터 또는 전략별 필터가 있으면 갱신 안 함)"
+        if core.FILTER_CH or core.FILTER_DIR or core.FILTER_VOTE or core.FILTER_BB or gate.BY_KEY or self._spec():     # 봇에 없는 설정
+            return "봇 파일 유지 (채널·방향 일치·다수결·볼린저 필터, 전략별 필터·수동 설정이 있으면 갱신 안 함)"
         android = platform == "android"       # 휴대폰 기록은 봇이 읽지 않는다(고정값·자료 길이 확인용)
         try:
             ok, msg, data = unified.export_adopted(
@@ -2725,6 +2876,7 @@ class BacktestApp(App):
         if notes:
             card.add_widget(_wrap("\n".join(notes), 11, C_TEXT))
         self._filter_buttons(card, key, None if self._chase_key(key).startswith("M:") else lambda: self._detail_redraw())
+        body.add_widget(self._section5_button(key, name))
         body.add_widget(card)
         if option_card is not None:
             body.add_widget(option_card)
@@ -3138,8 +3290,8 @@ class BacktestApp(App):
             self._apply_trade_range()
 
     def _apply_trade_range(self):
-        if self.preset:
-            st, en = split_range([d["date"] for d in self.trade_full["market"]], self.preset)
+        if self.preset:     # 결과에는 계산한 구간의 날짜만 있으므로 자료 전체 날짜로 나눈다(두 번 나누지 않게)
+            st, en = split_range(self.avail_dates if self.dates_full else [d["date"] for d in self.trade_full["market"]], self.preset)
         else:
             st, en = self.range_val["start"], self.range_val["end"]
         self.trade_res = slice_trading(self.trade_full, st, en)
@@ -3954,7 +4106,11 @@ class BacktestApp(App):
             self.set_status(text)
         Popup(title="알림", content=_wrap(text, 13, (1, 1, 1, 1)), size_hint=(0.9, 0.35)).open()
 
-    def copy_result(self, *_):
+    def copy_quick(self, *_):
+        """필터_·검토_ 시트를 뺀 매일용 저장."""
+        self.copy_result(quick=True)
+
+    def copy_result(self, *_, quick=False):
         """옵션 모두 ON / 모두 OFF 를 전체 전략으로 새로 계산해 엑셀 하나로 저장한다."""
         if self.run_btn.disabled or self.trade_run.disabled:
             self._notice("계산이 끝난 뒤 저장하세요")
@@ -3970,7 +4126,8 @@ class BacktestApp(App):
                    range=dict(self.range_val), amount=self.trade_amount, extra=dict(self.extra),
                    combos={n: list(v) for n, v in self.combos.items()},
                    sel=next((k for k, c in self.auto_chips.items() if c.active), "수동"),
-                   screen=None if self._is_stale() else self.trade_res, chase=self.chase, saved=self._saved_opts(), opt_apply=self.opt_chip.active, chase_off=self._chase_off_names())
+                   screen=None if self._is_stale() else self.trade_res, chase=self.chase, saved=self._saved_opts(), opt_apply=self.opt_chip.active, chase_off=self._chase_off_names(),
+                   quick=quick)
         from kivy.uix.popup import Popup
         label = _wrap("준비 중", 13, (1, 1, 1, 1))
         popup = Popup(title="엑셀 저장 자료 계산 중 (처음에는 오래 걸립니다)", content=label,
@@ -3981,14 +4138,18 @@ class BacktestApp(App):
         for b in buttons:
             b.disabled = True
 
-        def finish(temp, note, err):
+        def finish(temp, note, err, kept):
             popup.dismiss()
             for b in buttons:
                 b.disabled = False
             if err:
                 self._notice("저장 실패: %s" % err)
                 return
-            self._export = (temp, EXPORT_NAME + ".xlsx", note)
+            if kept:
+                target = self._put_backup(kept)
+                note += "\n저장분 백업: %s" % os.path.basename(target) if target else "\n※ 저장분 백업은 못 했습니다"
+            name = EXPORT_NAME + ("_빠른" if quick else "") + ("_일부실패" if "※ 일부 실패" in note else "")
+            self._export = (temp, name + ".xlsx", note)          # 실패가 있으면 이전 정상 파일을 덮지 않는다
             try:
                 self._save_to_folder()
             except Exception as e:
@@ -3996,17 +4157,25 @@ class BacktestApp(App):
                 self._notice("저장 실패: %s: %s" % (type(e).__name__, e))
 
         def work():
-            temp, note, err = os.path.join(self.user_data_dir, "export.xlsx"), "", None
+            temp, note, err, kept = os.path.join(self.user_data_dir, "export.xlsx"), "", None, None
             try:
                 parts, fails = self._export_parts(cfg, say)
                 say("엑셀 파일 만드는 중")
                 write_xlsx(temp, parts)
                 if fails:
                     note = "\n※ 일부 실패: %s" % ", ".join(fails)
+                say("저장분 백업 만드는 중")
+                try:
+                    kept = os.path.join(self.user_data_dir, "backup.zip")
+                    if not backup.make(self.user_data_dir, kept):
+                        kept = None
+                except Exception:               # 백업 실패가 엑셀 저장을 막지 않게
+                    traceback.print_exc()
+                    kept, note = None, note + "\n※ 저장분 백업은 못 했습니다"
             except BaseException as e:
                 traceback.print_exc()
                 err = "%s: %s" % (type(e).__name__, e)
-            Clock.schedule_once(lambda dt: finish(temp, note, err))
+            Clock.schedule_once(lambda dt: finish(temp, note, err, kept))
 
         keep_awake.Thread(target=work, daemon=True).start()
 
@@ -4056,7 +4225,7 @@ class BacktestApp(App):
             used_path = used_path or used
             if full:
                 try:
-                    part = slice_trading(full, *dates_of([d["date"] for d in full["market"]]))
+                    part = slice_trading(full, start, end)      # full 은 이미 구간만 계산한 것(다시 나누지 않는다)
                     if not part:
                         raise ValueError("선택한 구간에 전체전략 자료가 없습니다")
                     data = part.get("all", part)
@@ -4093,7 +4262,7 @@ class BacktestApp(App):
             groups.append(("추격" + tag + "_", parts))
         if not main and not trade:
             raise ValueError("계산된 결과가 없습니다: %s" % ", ".join(fails))
-        if parts_of:
+        if parts_of and not cfg.get("quick"):
             say("전 전략·랭킹 그룹 상세분석 (옵션 ON/OFF) 만드는 중")
             try:
                 import reports as detail_export
@@ -4111,7 +4280,8 @@ class BacktestApp(App):
                 traceback.print_exc()
                 fails.append("검토 자료")
         try:                                    # 필터 ON/OFF 비교(화면 버튼과 무관)
-            groups.append(("필터_", self._filter_compare_sheets(cfg, used_path or cfg["path"], dates_of, say)))
+            if not cfg.get("quick"):
+                groups.append(("필터_", self._filter_compare_sheets(cfg, used_path or cfg["path"], dates_of, say)))
         except Exception:
             traceback.print_exc()
             fails.append("필터 비교")
@@ -4163,8 +4333,14 @@ class BacktestApp(App):
                 for n in names:
                     setattr(core, "FILTER_" + n, n in on)
                 step = lambda m: say("필터 비교 %s (%d/%d)\n%s" % (label, i + 1, len(reports.FILTER_CASES), m))
-                runs[label] = unified.run_all(path, progress=step, delay=cfg["delay"], slip=cfg["slip"],
-                                              cache_dir=self.user_data_dir, chase=cfg["chase"])
+                run = unified.run_all(path, progress=step, delay=cfg["delay"], slip=cfg["slip"],
+                                      cache_dir=self.user_data_dir, chase=cfg["chase"])
+                # 6개 조합을 함께 들고 있으므로 비교 시트에 쓰는 값만 남긴다(거래 내역·분 가격은 버림)
+                runs[label] = {"rows": run["rows"], "capital": run["capital"],
+                               "market": [{"date": d["date"]} for d in run["market"]],
+                               "recs": {d: {k: {f: r.get(f, 0) for f in ("pnl", "trades", "wins")}
+                                            for k, r in recs.items()} for d, recs in run["recs"].items()}}
+                del run
         finally:
             for n, v in zip(names, keep):
                 setattr(core, "FILTER_" + n, v)
@@ -4178,7 +4354,7 @@ class BacktestApp(App):
             Intent = autoclass("android.content.Intent")
             intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
             intent.addCategory(Intent.CATEGORY_OPENABLE)
-            intent.setType("application/vnd.openxmlformats-officedocument.wordprocessingml.document" if name.endswith(".docx") else "text/html" if name.endswith(".html") else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            intent.setType("application/vnd.openxmlformats-officedocument.wordprocessingml.document" if name.endswith(".docx") else "application/zip" if name.endswith(".zip") else "text/html" if name.endswith(".html") else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
             intent.putExtra(Intent.EXTRA_TITLE, name)
             self._java()                                  # 결과를 받기 전에 자바 클래스를 준비
             activity.bind(on_activity_result=self._on_save)
@@ -4216,6 +4392,205 @@ class BacktestApp(App):
         except Exception as e:
             traceback.print_exc()
             self._notice("저장 실패: %s: %s" % (type(e).__name__, e))
+
+    # --- 저장분 백업·불러오기 (앱 삭제·앱 데이터 삭제 대비)
+    def _backup_folders(self):
+        folders = [DOWNLOAD_DIR]
+        if platform != "android":
+            folders += [os.path.expanduser("~/Downloads"), HERE]
+        return [f for f in folders if os.path.isdir(f)]
+
+    def _put_backup(self, temp):
+        """다운로드 폴더에 복사하고 경로를 반환(실패하면 None). 재설치 전에 만든 파일은 덮어쓸 수 없어,
+        그때는 이 설치에서 계속 쓸 다른 이름을 하나 정한다."""
+        import shutil
+        memo = os.path.join(self.user_data_dir, "backup_name.txt")
+        try:
+            with open(memo, encoding="utf-8") as f:
+                spare = os.path.basename(f.read().strip())
+        except OSError:
+            spare = ""
+        spare = spare or "%s_%s.zip" % (backup.NAME, datetime.now().strftime("%Y%m%d_%H%M%S"))
+        for folder in self._backup_folders():
+            for name in (backup.NAME + ".zip", spare):
+                target = os.path.join(folder, name)
+                try:
+                    if os.path.isfile(target) and backup.smaller(temp, target):
+                        prev = os.path.join(folder, backup.NAME + "_이전.zip")
+                        if not backup.smaller(target, prev):        # 이미 더 큰 이전본이 있으면 둔다
+                            try:
+                                shutil.copyfile(target, prev)
+                            except OSError:                          # 못 남기면 덮지 않고 다른 이름으로
+                                if name != spare:
+                                    continue
+                    shutil.copyfile(temp, target)
+                except OSError:
+                    traceback.print_exc()
+                    continue
+                if name == spare:
+                    try:
+                        with open(memo, "w", encoding="utf-8") as f:
+                            f.write(spare)
+                    except OSError:
+                        pass
+                return target
+        return None
+
+    def _busy(self):
+        return self.run_btn.disabled or self.trade_run.disabled
+
+    def _hold(self, on):
+        for b in (self.run_btn, self.trade_run, self.copy_btn):
+            b.disabled = on
+
+    def backup_now(self, *_):
+        if self._busy():
+            self._notice("계산이 끝난 뒤 백업하세요")
+            return
+        copy_off = self.copy_btn.disabled
+        self._hold(True)
+        self.set_status("저장분 백업 중...")
+        temp = os.path.join(self.user_data_dir, "backup.zip")
+
+        def finish(n, err):
+            self._hold(False)
+            self.copy_btn.disabled = copy_off
+            self.set_status("")
+            if err:
+                self._notice("백업 실패: %s" % err)
+                return
+            if not n:
+                self._notice("백업할 저장분이 없습니다. 실행이나 엑셀저장으로 계산한 뒤 백업하세요")
+                return
+            target = self._put_backup(temp)
+            if target:
+                self._notice("저장분을 백업했습니다\n%s" % target)
+                return
+            self._export = (temp, backup.NAME + ".zip", "")
+            if not (platform == "android" and self._ask_save(backup.NAME + ".zip")):
+                self._notice("백업 실패: 다운로드 폴더에 쓸 수 없습니다")
+
+        def work():
+            n, err = 0, None
+            try:
+                n = backup.make(self.user_data_dir, temp)
+            except Exception as e:
+                traceback.print_exc()
+                err = "%s: %s" % (type(e).__name__, e)
+            Clock.schedule_once(lambda dt: finish(n, err))
+        threading.Thread(target=work, daemon=True).start()
+
+    def pick_backup(self, *_):
+        if self._busy():
+            self._notice("계산이 끝난 뒤 불러오세요")
+            return
+        if platform != "android":
+            self._browse_backup()
+            return
+        try:
+            from jnius import autoclass
+            from android import activity
+            Intent = autoclass("android.content.Intent")
+            intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+            intent.addCategory(Intent.CATEGORY_OPENABLE)
+            intent.setType("*/*")
+            self._java()                                  # 결과를 받기 전에 자바 클래스를 준비
+            activity.bind(on_activity_result=self._on_backup_pick)
+            self._picking = True
+            autoclass("org.kivy.android.PythonActivity").mActivity.startActivityForResult(intent, 4244)
+        except Exception as e:
+            traceback.print_exc()
+            self._picking = False
+            self._notice("파일 선택창을 열지 못했습니다: %s" % e)
+
+    def _browse_backup(self):
+        from kivy.uix.popup import Popup
+        from kivy.uix.filechooser import FileChooserListView
+        start = (self._backup_folders() or [HERE])[0]
+        fc = FileChooserListView(path=start, filters=["*.zip"])
+        box = BoxLayout(orientation="vertical", spacing=dp(8))
+        box.add_widget(fc)
+        pop = Popup(title="저장분 백업 파일 선택", content=box, size_hint=(.96, .9))
+
+        def choose(*_):
+            if fc.selection:
+                pop.dismiss()
+                self._restore_backup(fc.selection[0])
+        b = _btn("선택", C_BLUE, size_hint_y=None, height=dp(48))
+        b.bind(on_release=choose)
+        box.add_widget(b)
+        pop.open()
+
+    def _on_backup_pick(self, request, result, intent):
+        if request != 4244:
+            return
+        try:
+            from android import activity
+            activity.unbind(on_activity_result=self._on_backup_pick)
+        except Exception:
+            pass
+        uri = intent.getData() if result == -1 and intent is not None else None
+        Clock.schedule_once(lambda dt: self._restore_backup(uri))
+
+    def _restore_backup(self, source):
+        """source = 파일 경로(PC) 또는 안드로이드 URI."""
+        self._picking = False
+        if source is None or self._busy():
+            return
+        self._hold(True)
+        self.set_status("저장분 불러오는 중...")
+
+        def work():
+            temp, got, err = os.path.join(self.user_data_dir, "restore.zip"), None, None
+            try:
+                if not isinstance(source, str):
+                    jv = self._java()
+                    resolver = jv["Activity"].mActivity.getContentResolver()
+                    stream = resolver.openInputStream(source)
+                    try:
+                        try:                                          # Android 10+
+                            out = jv["Out"](temp)
+                            try:
+                                jv["FileUtils"].copy(stream, out)
+                            finally:
+                                out.close()
+                        except Exception:                             # 대체: java.nio.file.Files
+                            stream.close()
+                            stream = resolver.openInputStream(source)
+                            jv["Files"].copy(stream, jv["Paths"].get(temp), jv["Opt"].REPLACE_EXISTING)
+                    finally:
+                        stream.close()
+                got = backup.restore(self.user_data_dir, temp if not isinstance(source, str) else source, HERE)
+            except Exception as e:
+                traceback.print_exc()
+                err = "%s" % e
+            finally:
+                if os.path.exists(temp):
+                    os.remove(temp)
+                if not isinstance(source, str):
+                    self._detach()
+            Clock.schedule_once(lambda dt: self._restored(got, err))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _restored(self, got, err):
+        from kivy.uix.popup import Popup
+        self.set_status("")
+        if err:
+            self._hold(False)
+            self._notice("불러오기 실패: %s" % err)
+            return
+        usable, stale, settings = got
+        text = "저장분 %d일치, 설정 %d개를 불러왔습니다." % (usable, settings)
+        if stale:
+            text += "\n예전 앱 코드로 만든 기록은 쓰지 않고 다시 계산합니다."
+        # 켜져 있는 화면의 옛 설정이 불러온 설정을 덮어쓰지 않도록 여기서 종료한다
+        text += "\n앱을 종료한 뒤 다시 켜고 자료 파일을 선택하세요."
+        box = BoxLayout(orientation="vertical", spacing=dp(8))
+        box.add_widget(_wrap(text, 13, (1, 1, 1, 1)))
+        b = _btn("앱 종료", C_BLUE, size_hint_y=None, height=dp(48))
+        b.bind(on_release=lambda *_: self.stop())
+        box.add_widget(b)
+        Popup(title="불러오기 완료", content=box, size_hint=(0.9, 0.45), auto_dismiss=False).open()
 
     def _save_to_folder(self):
         """다운로드 폴더에 저장(같은 이름은 덮어씀). 쓸 수 없으면 안드로이드는 저장 위치 선택창, PC는 다른 폴더."""
