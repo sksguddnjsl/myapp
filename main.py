@@ -84,6 +84,8 @@ SLOT_NAMES = ("최적",) + core.SLOTS
 MAIN_EQ = {"s15": "B", "s15a": "B-1", "s15b": "B-2", "s15c": "B-3", "s15d": "A1", "amom": "A2", "amom_a1": "A1"}
 EXTRA_COLORS = ((1.0, 0.55, 0.2, 1), (0.6, 1.0, 0.8, 1), (0.85, 0.7, 1.0, 1), (1.0, 0.9, 0.6, 1), (0.6, 0.85, 1.0, 1))
 L = core.label          # 화면 표시 이름
+# 마지막 결과를 만든 계산 코드. 지문이 다르면 옛 결과를 다시 보여 주지 않는다
+RESULT_CODE = ("core.py", "analysis.py") + backup.REPLAY_CODE
 STRAT_DESC = {
     "최적1": "'수동 구성'에서 최적1로 고른 전략들의 균등 평균(100만원 기준).",
     "최적2": "'수동 구성'에서 최적2로 고른 전략들의 균등 평균(100만원 기준).",
@@ -547,10 +549,6 @@ class Chip(ToggleButton):
     @property
     def active(self):
         return self.state == "down"
-
-
-class TapRow(ButtonBehavior, BoxLayout):
-    """누를 수 있는 한 줄."""
 
 
 def _btn(text, bg, **kw):
@@ -1152,6 +1150,74 @@ def report_sheets(parts):
     return sheets
 
 
+REPORT_PAGE = 40        # 분석 엑셀 보기: 한 화면의 행 수
+
+
+def read_report(path):
+    """저장한 분석 엑셀 -> {시트 이름: [[글자, ...], ...]}."""
+    if not zipfile.is_zipfile(path):
+        raise ValueError("엑셀 파일(.xlsx)이 아니거나 덜 받은 파일입니다")
+    import openpyxl
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+
+    def show(cell):
+        v = cell.value
+        if v is None:
+            return ""
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            fmt = getattr(cell, "number_format", None) or ""
+            if fmt.endswith("%"):
+                return "%.1f%%" % (v * 100)
+            if fmt == "#,##0":
+                return format(int(round(v)), ",")
+            return "%g" % v if isinstance(v, float) else str(v)
+        return str(v)
+    try:
+        sheets = {}
+        for ws in wb.worksheets:
+            rows = []
+            for cells in ws.iter_rows():
+                row = [show(c) for c in cells]
+                while row and not row[-1]:
+                    row.pop()
+                rows.append(row)
+            while rows and not rows[-1]:
+                rows.pop()
+            if rows:
+                sheets[ws.title] = rows
+        return sheets
+    finally:
+        wb.close()
+
+
+def report_table(rows, width):
+    """행 목록 -> 표. 칸이 하나인 행(제목·설명)은 화면 폭에 맞춰 줄바꿈한다."""
+    cols = max([len(r) for r in rows] + [1])
+    widths = [dp(110)] + [dp(84)] * (cols - 1)
+    total = max(width, sum(widths))
+    table = _column(spacing=2)
+    table.size_hint_x, table.width = None, total
+
+    def cell(text, w, color):
+        lb = Label(text=text, font_size=sp(11), color=color, halign="left", valign="top",
+                   size_hint=(None, None), width=w, text_size=(w - dp(4), None))
+        lb.texture_update()
+        lb.height = max(dp(18), lb.texture_size[1] + dp(4))
+        return lb
+    for row in rows:
+        if len(row) <= 1:
+            text = row[0] if row else ""
+            table.add_widget(cell(text, width, C_HEAD if text.startswith(("===", "[", "####")) else C_TEXT))
+            continue
+        cells = [cell(t, w, C_TEXT) for t, w in zip(row, widths)]
+        line = BoxLayout(size_hint=(None, None), width=sum(widths[:len(row)]), height=max(c.height for c in cells))
+        for c in cells:
+            c.height = line.height
+            line.add_widget(c)
+        table.add_widget(line)
+    return table
+
+
 def write_xlsx(path, groups):
     """groups = [(시트 머리글, [(제목, 글)])]."""
     import openpyxl
@@ -1356,6 +1422,9 @@ class BacktestApp(App):
             b.bind(on_release=fn)
             keep_row.add_widget(b)
         card.add_widget(keep_row)
+        self.view_btn = _btn("분석 엑셀 불러오기", C_BTN, radius=10, size_hint_y=None, height=dp(44))
+        self.view_btn.bind(on_release=self.pick_report)
+        card.add_widget(self.view_btn)
         root.add_widget(card)
 
         root.add_widget(_text("백테스트 전략 선택", 15, C_GOLD, h=26, bold=True))
@@ -1596,6 +1665,10 @@ class BacktestApp(App):
                 out.append(p)
         return out
 
+    def _delay_slip(self):
+        """(지연분, 슬립틱). 빈 칸은 1, 상한은 모든 계산에서 같다."""
+        return tuple(min(limit, max(0, int(self.cap_in[k].text or 1))) for k, limit in (("delay", 20), ("slip", 10)))
+
     def _run_trading(self, *_):
         if self.trade_run.disabled:
             return
@@ -1606,8 +1679,7 @@ class BacktestApp(App):
         self.trade_fail.clear_widgets()
         self.trade_run.disabled = True
         _set_badge(self.trade_badge, "계산 중", C_HEAD)
-        delay, slip = (min(limit, max(0, int(self.cap_in[k].text or 1)))      # 메인화면 설정 사용
-                       for k, limit in (("delay", 20), ("slip", 10)))
+        delay, slip = self._delay_slip()      # 메인화면 설정 사용
         # 누르자마자 상태와 경과 시간을 표시(첫 메시지가 늦어도 멈춘 것처럼 보이지 않게)
         stage, sec = ["전략 모듈 불러오는 중"], [0]
 
@@ -1649,8 +1721,7 @@ class BacktestApp(App):
         if not paths:
             self._notice("파일이 없습니다. 메인화면에서 파일을 선택하세요")
             return
-        delay, slip = (min(limit, max(0, int(self.cap_in[k].text or 1)))
-                       for k, limit in (("delay", 20), ("slip", 10)))
+        delay, slip = self._delay_slip()      # 메인화면 설정 사용
         chase, (start, end) = self.chase, self._run_range()
         self.run_btn.disabled = self.trade_run.disabled = self.best_btn.disabled = True
 
@@ -3479,8 +3550,7 @@ class BacktestApp(App):
         if not self._commit_range(0):
             self.set_status("분석 구간 날짜를 확인하세요")
             return
-        caps = {k: int(b.text) if b.text.isdigit() else 1 for k, b in self.cap_in.items()}
-        ex = {k: caps.pop(k) for k in ("delay", "slip")}
+        ex = dict(zip(("delay", "slip"), self._delay_slip()))
         try:
             from datetime import datetime as _dt
             st, en = self.range_val["start"], self.range_val["end"]
@@ -3585,7 +3655,8 @@ class BacktestApp(App):
         """마지막 계산 결과를 앱 전용 폴더에 남겨, 앱을 다시 켜도 순위가 보이게 한다."""
         import pickle
         try:
-            payload = {"main": self.res, "trade": self.trade_full, "sig": self._settings_sig()}
+            payload = {"main": self.res, "trade": self.trade_full, "sig": self._settings_sig(),
+                       "code": backup.code_stamp(HERE, RESULT_CODE)}
             with open(self._last_result_file(), "wb") as f:
                 pickle.dump(payload, f)
         except Exception:
@@ -3598,6 +3669,9 @@ class BacktestApp(App):
             with open(self._last_result_file(), "rb") as f:
                 p = pickle.load(f)
             if p.get("sig") != self._settings_sig():
+                return
+            if p.get("code") != backup.code_stamp(HERE, RESULT_CODE):
+                self.set_status("앱이 바뀌어 이전 결과는 표시하지 않습니다. 다시 실행하세요")
                 return
             if p.get("main"):
                 self._done(p["main"])
@@ -4121,7 +4195,7 @@ class BacktestApp(App):
         if not (self._commit_range(0) and self._commit_range(1)):
             self._notice("분석 구간 날짜를 확인하세요")
             return
-        delay, slip = (min(limit, max(0, int(self.cap_in[k].text or 1))) for k, limit in (("delay", 20), ("slip", 10)))
+        delay, slip = self._delay_slip()
         cfg = dict(path=self.path, paths=self._trade_paths(), delay=delay, slip=slip, preset=self.preset,
                    range=dict(self.range_val), amount=self.trade_amount, extra=dict(self.extra),
                    combos={n: list(v) for n, v in self.combos.items()},
@@ -4311,7 +4385,7 @@ class BacktestApp(App):
         for k, v in sorted(gate.BY_KEY.items()):
             info.append("전략별 진입 필터 %s\t%s" % (k, ", ".join(n for n, on in zip(
                 ("개인·지수 동행", "합의 시 지수 역행", "채널 방향", "방향 일치", "다수결 65%", "볼린저 방향"), v) if on) or "모두 해제"))
-        info.append("필터_ 시트\t필터별 ON/OFF 비교 · 추격금지 %s 일괄 · 매매옵션 미적용 · 합의 지수 역행 필터는 화면 설정" % ("ON" if cfg["chase"] else "OFF"))
+        info.append("필터_ 시트\t필터별 ON/OFF 비교 · 추격금지 %s 일괄 · 매매옵션 미적용 · 전략별 필터 미적용 · 합의 지수 역행 필터는 화면 설정" % ("ON" if cfg["chase"] else "OFF"))
         import analysis as option_gate
         info.append("추격금지 해제 전략\t%s" % (", ".join(sorted(cfg["chase_off"])) or "없음"))
         info += ["적용(추격%s) %s\t%s [%s]" % (t, k, option_gate.opt_label(o), s)
@@ -4328,22 +4402,24 @@ class BacktestApp(App):
         names = ("CH", "DIR", "FLOW_SAME", "VOTE", "BB")
         keep = [getattr(core, "FILTER_" + n) for n in names]
         runs = {}
-        try:
-            for i, (label, on) in enumerate(reports.FILTER_CASES):
-                for n in names:
-                    setattr(core, "FILTER_" + n, n in on)
-                step = lambda m: say("필터 비교 %s (%d/%d)\n%s" % (label, i + 1, len(reports.FILTER_CASES), m))
-                run = unified.run_all(path, progress=step, delay=cfg["delay"], slip=cfg["slip"],
-                                      cache_dir=self.user_data_dir, chase=cfg["chase"])
-                # 6개 조합을 함께 들고 있으므로 비교 시트에 쓰는 값만 남긴다(거래 내역·분 가격은 버림)
-                runs[label] = {"rows": run["rows"], "capital": run["capital"],
-                               "market": [{"date": d["date"]} for d in run["market"]],
-                               "recs": {d: {k: {f: r.get(f, 0) for f in ("pnl", "trades", "wins")}
-                                            for k, r in recs.items()} for d, recs in run["recs"].items()}}
-                del run
-        finally:
-            for n, v in zip(names, keep):
-                setattr(core, "FILTER_" + n, v)
+        # 전략별 필터가 비교 조합을 덮어쓰지 않게 unified.run_all 대신 trading_bridge.run_all 로 재현한다
+        with unified.LOCK:
+            try:
+                for i, (label, on) in enumerate(reports.FILTER_CASES):
+                    for n in names:
+                        setattr(core, "FILTER_" + n, n in on)
+                    step = lambda m: say("필터 비교 %s (%d/%d)\n%s" % (label, i + 1, len(reports.FILTER_CASES), m))
+                    run = unified.trading_bridge.run_all(path, progress=step, delay=cfg["delay"], slip=cfg["slip"],
+                                                         cache_dir=self.user_data_dir, chase=cfg["chase"])
+                    # 6개 조합을 함께 들고 있으므로 비교 시트에 쓰는 값만 남긴다(거래 내역·분 가격은 버림)
+                    runs[label] = {"rows": run["rows"], "capital": run["capital"],
+                                   "market": [{"date": d["date"]} for d in run["market"]],
+                                   "recs": {d: {k: {f: r.get(f, 0) for f in ("pnl", "trades", "wins")}
+                                                for k, r in recs.items()} for d, recs in run["recs"].items()}}
+                    del run
+            finally:
+                for n, v in zip(names, keep):
+                    setattr(core, "FILTER_" + n, v)
         market = [d["date"] for d in runs[reports.FILTER_CASES[0][0]]["market"]]
         return reports.filter_sheets(runs, cfg["amount"], *dates_of(market))
 
@@ -4591,6 +4667,148 @@ class BacktestApp(App):
         b.bind(on_release=lambda *_: self.stop())
         box.add_widget(b)
         Popup(title="불러오기 완료", content=box, size_hint=(0.9, 0.45), auto_dismiss=False).open()
+
+    # --- 분석 엑셀 불러오기 (저장해 둔 결과를 화면에서 보기. 계산 저장분은 바꾸지 않는다)
+    def pick_report(self, *_):
+        if platform != "android":
+            self._browse_report()
+            return
+        try:
+            from jnius import autoclass
+            from android import activity
+            Intent = autoclass("android.content.Intent")
+            intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+            intent.addCategory(Intent.CATEGORY_OPENABLE)
+            intent.setType("*/*")
+            self._java()                                  # 결과를 받기 전에 자바 클래스를 준비
+            activity.bind(on_activity_result=self._on_report_pick)
+            self._picking = True
+            autoclass("org.kivy.android.PythonActivity").mActivity.startActivityForResult(intent, 4245)
+        except Exception as e:
+            traceback.print_exc()
+            self._picking = False
+            self._notice("파일 선택창을 열지 못했습니다: %s" % e)
+
+    def _browse_report(self):
+        from kivy.uix.popup import Popup
+        from kivy.uix.filechooser import FileChooserListView
+        start = (self._backup_folders() or [HERE])[0]
+        fc = FileChooserListView(path=start, filters=["*.xlsx", "*.xlsm"])
+        box = BoxLayout(orientation="vertical", spacing=dp(8))
+        box.add_widget(fc)
+        pop = Popup(title="분석 엑셀 파일 선택", content=box, size_hint=(.96, .9))
+
+        def choose(*_):
+            if fc.selection:
+                pop.dismiss()
+                self._load_report(fc.selection[0])
+        row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
+        for text, bg, fn in (("취소", C_CARD, lambda *_: pop.dismiss()), ("선택", C_BLUE, choose)):
+            b = _btn(text, bg)
+            b.bind(on_release=fn)
+            row.add_widget(b)
+        box.add_widget(row)
+        pop.open()
+
+    def _on_report_pick(self, request, result, intent):
+        if request != 4245:
+            return
+        try:
+            from android import activity
+            activity.unbind(on_activity_result=self._on_report_pick)
+        except Exception:
+            pass
+        uri = intent.getData() if result == -1 and intent is not None else None
+        Clock.schedule_once(lambda dt: self._load_report(uri))
+
+    def _load_report(self, source):
+        """source = 파일 경로(PC) 또는 안드로이드 URI."""
+        self._picking = False
+        if source is None or self.view_btn.disabled:
+            return
+        self.view_btn.disabled = True            # 읽는 동안 다시 고르면 임시 파일이 겹친다
+        self.set_status("분석 엑셀 읽는 중...")
+
+        def work():
+            temp, sheets, err = os.path.join(self.user_data_dir, "view.xlsx"), None, None
+            try:
+                if not isinstance(source, str):
+                    jv = self._java()
+                    resolver = jv["Activity"].mActivity.getContentResolver()
+                    stream = resolver.openInputStream(source)
+                    try:
+                        try:                                          # Android 10+
+                            out = jv["Out"](temp)
+                            try:
+                                jv["FileUtils"].copy(stream, out)
+                            finally:
+                                out.close()
+                        except Exception:                             # 대체: java.nio.file.Files
+                            stream.close()
+                            stream = resolver.openInputStream(source)
+                            jv["Files"].copy(stream, jv["Paths"].get(temp), jv["Opt"].REPLACE_EXISTING)
+                    finally:
+                        stream.close()
+                sheets = read_report(source if isinstance(source, str) else temp)
+            except Exception as e:
+                traceback.print_exc()
+                err = "%s" % e
+            finally:
+                if os.path.exists(temp):
+                    os.remove(temp)
+                if not isinstance(source, str):
+                    self._detach()
+            Clock.schedule_once(lambda dt: self._show_report(sheets, err))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_report(self, sheets, err):
+        from kivy.uix.popup import Popup
+        from kivy.uix.spinner import Spinner
+        self.view_btn.disabled = False
+        self.set_status("")
+        if err or not sheets:
+            self._notice("불러오기 실패: %s" % (err or "내용이 없습니다"))
+            return
+        box = BoxLayout(orientation="vertical", spacing=dp(6), padding=dp(4))
+        names = list(sheets)
+        pick = Spinner(text=names[0], values=names, size_hint_y=None, height=dp(44),
+                       background_normal="", background_color=C_BTN, color=C_TEXT, font_size=sp(13))
+        box.add_widget(pick)
+        view = ScrollView(do_scroll_x=True, do_scroll_y=True, bar_width=dp(3),
+                          scroll_type=["content", "bars"])
+        box.add_widget(view)
+        nav = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(6))
+        prev_b, next_b, close_b = _btn("이전", C_BTN), _btn("다음", C_BTN), _btn("닫기", C_BLUE)
+        page_lb = _text("", 12, C_MUTED, "center")
+        for w in (prev_b, page_lb, next_b, close_b):
+            nav.add_widget(w)
+        box.add_widget(nav)
+        popup = Popup(title="분석 엑셀", content=box, size_hint=(1, 1), auto_dismiss=False)
+        page = [0]
+
+        def draw(*_):
+            rows = sheets[pick.text]
+            pages = max(1, (len(rows) + REPORT_PAGE - 1) // REPORT_PAGE)
+            page[0] = min(max(page[0], 0), pages - 1)
+            page_lb.text = "%d / %d" % (page[0] + 1, pages)
+            view.clear_widgets()
+            view.add_widget(report_table(rows[page[0] * REPORT_PAGE:(page[0] + 1) * REPORT_PAGE],
+                                         max(dp(200), view.width)))
+            view.scroll_x, view.scroll_y = 0, 1
+
+        def move(step):
+            page[0] += step
+            draw()
+
+        def change(*_):
+            page[0] = 0
+            draw()
+        pick.bind(text=change)
+        prev_b.bind(on_release=lambda *_: move(-1))
+        next_b.bind(on_release=lambda *_: move(1))
+        close_b.bind(on_release=lambda *_: popup.dismiss())
+        popup.bind(on_open=lambda *_: Clock.schedule_once(draw, 0.1))       # 폭이 정해진 뒤 그린다
+        popup.open()
 
     def _save_to_folder(self):
         """다운로드 폴더에 저장(같은 이름은 덮어씀). 쓸 수 없으면 안드로이드는 저장 위치 선택창, PC는 다른 폴더."""

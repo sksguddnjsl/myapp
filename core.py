@@ -1139,7 +1139,6 @@ def _cells_for(dates, ups, ix):
 def _search(series, dates, ups, pool, mode, ix, dedup, max_k, top):
     import heapq
     cells = _cells_for(dates, ups, ix)
-    n = len(ix)
     base = {p: [series[p][i] for i in ix] for p in pool}
     cells_loc = []
     pos = {i: j for j, i in enumerate(ix)}
@@ -1264,7 +1263,6 @@ def _run_backtest(days_raw, options=("2",), fee=FEE, end_date=None, progress=Non
     series, trades_by, ntr = {}, {}, {}
 
     # B
-    need_B = True
     B, Bt = [], []
     timed = {k: [] for k in BSUB}              # 합의매매용 시각 포함 거래
     parts = {k: ([], []) for k in BSUB}          # (v46) B-1~B-4 일손익(수익률 합 x 100만원)과 거래

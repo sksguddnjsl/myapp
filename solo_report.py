@@ -3,11 +3,13 @@
 import datetime
 import random
 
+import ranking as strategy_score
 from reports import Doc, load_series, pct, line_chart, column_chart
-from plan_report import _mdd, _mix
+from plan_report import BOT_FILTERS, _mdd, _mix, replay, same, series
 
 
-def make(path, data, other, cond, key, judged=None, filters=None, doc=None):
+def make(path, info, cond, key, judged=None, filters=None, doc=None):
+    data, runs = info["view"], info["runs"]
     dates = [d["date"] for d in data["market"]]
     n = len(dates)
     if n < 9:
@@ -29,12 +31,16 @@ def make(path, data, other, cond, key, judged=None, filters=None, doc=None):
     tr = lambda idx: [t for i in idx for t in trades[i]]
     rate = lambda ts: "%.0f%%" % (100.0 * sum(t[2] > 0 for t in ts) / len(ts)) if ts else "-"
     mean = lambda xs: won(sum(xs) / len(xs)) if xs else "-"
-    chg = "성과" if not old or avg(now) >= avg(old) else "부진"
+    chg = "현황" if not old else "성과" if avg(now) >= avg(old) else "부진"
+    before = "이전 기간 자료는 없습니다" if not old else "이전 기간은 %s원입니다" % won(avg(old))
 
     # 함께 운용할 전략: 50:50 손익/MDD 최대
     score = lambda x: sum(x) / max(-_mdd(x), 5000.0)
-    others = [m for m in S if m != key and sum(S[m]) > 0]
-    best = lambda idx: max(others, key=lambda m: score([(v[i] + S[m][i]) / 2 for i in idx]), default=None)
+    def best(idx):          # 후보 선별·점수 모두 idx 구간 값만 쓴다(뒤 구간을 미리 보지 않게)
+        others = [m for m in S if m != key and sum(S[m][i] for i in idx) > 0 and not strategy_score.conflict(key, m)]
+        return max(others, key=lambda m: score([(v[i] + S[m][i]) / 2 for i in idx]), default=None)
+    def label_of(m):        # 계열 키 -> 이름(지금 추격금지 설정)
+        return names.get(m, m) + ("(추격금지 %s)" % info["state"][m] if m in info["state"] else "")
     mate = best(range(n))
     recent = tr(range(max(0, n - 20), n))
     win20 = 100.0 * sum(t[2] > 0 for t in recent) / len(recent) if recent else None
@@ -51,9 +57,9 @@ def make(path, data, other, cond, key, judged=None, filters=None, doc=None):
     doc.note("%s · %s · 1회 100만원" % (datetime.date.today(), cond))
 
     doc.h("1. 요약")
-    doc.text("전체 손익 %s원, MDD %s원입니다. %s 하루 평균은 %s원, 이전 기간은 %s원입니다." % (
-        won(sum(v)), won(_mdd(v)), label, won(avg(now)), won(avg(old))), bold=True)
-    table(["권장", "내용"], [["함께 운용", "%s 50만원 + %s 50만원" % (name, mate) if mate else "해당 없음"],
+    doc.text("전체 손익 %s원, MDD %s원입니다. %s 하루 평균은 %s원, %s." % (
+        won(sum(v)), won(_mdd(v)), label, won(avg(now)), before), bold=True)
+    table(["권장", "내용"], [["함께 운용", "%s 50만원 + %s 50만원" % (label_of(key), label_of(mate)) if mate else "해당 없음"],
                            ["현재 판정", "최근 20일 거래 승률 %s: %s" % ("-" if win20 is None else "%.1f%%" % win20, verdict)]])
 
     doc.h("2. 전략과 조건")
@@ -105,13 +111,16 @@ def make(path, data, other, cond, key, judged=None, filters=None, doc=None):
 
     doc.h("5. 권장 매매 분석")
     doc.h("5.1 추격금지 비교", 2)
-    rows = []
-    for src in (data, other):
-        if src:
-            index = {d["date"] for d in src["market"]}
-            x = [(src["recs"].get(d, {}).get(key) or {}).get("pnl", 0.0) * k for d in dates if d in index]
-            rows.append(["ON" if src.get("chase") else "OFF", won(sum(x)), won(_mdd(x))])
-    table(["추격금지", "손익", "MDD"], rows)
+    on, off = series(runs[True], key, dates, k), series(runs[False], key, dates, k)
+    pairs = [("ON=OFF", on)] if same(on, off) else [("ON", on), ("OFF", off)]
+    rows = [[t + (" *" if same(x, v) else ""), won(sum(x)), won(_mdd(x))] for t, x in pairs if any(x)]
+    if rows:
+        table(["추격금지", "손익", "MDD"], rows)
+        doc.note("* 지금 화면 설정. 실매매 봇에 있는 진입 필터만 적용한 값입니다.")
+    else:
+        doc.text("이 전략은 추격금지 ON/OFF 비교 자료가 없습니다.")
+    if info["excluded"]:
+        doc.text("봇에 없어 제외한 화면 설정: %s" % " / ".join(info["excluded"]))
     doc.h("5.2 옵션 하나씩", 2)
     if judged and judged["rows"]:
         table(["옵션", "전반 차이", "중반 차이", "후반 차이", "판정"], [
@@ -123,20 +132,23 @@ def make(path, data, other, cond, key, judged=None, filters=None, doc=None):
     if filters:
         table(["필터 (하나씩 전환)", "손익", "MDD", "거래", "승률"], [
             [t, won(sum(x)), won(_mdd(x)), len(ts), rate(ts)] for t, x, ts in filters])
-        doc.note("첫 줄이 현재 설정이고, 나머지는 해당 필터 하나만 바꾼 결과입니다. 옵션 적용 전 값입니다.")
+        doc.note("첫 줄은 봇 필터와 지금 추격금지 설정이고, 나머지는 필터 하나만 바꾼 결과입니다. 옵션 적용 전 값입니다.")
     else:
         doc.text("이 전략은 필터 비교 자료가 없습니다.")
     if mate:
         pair = _mix(v, S[mate])
         doc.h("5.4 포트폴리오", 2)
         table(["구성", "손익", "MDD"], [[t, won(sum(x)), won(_mdd(x))] for t, x in
-                                      ((name + " 단독", v), (mate + " 단독", S[mate]), ("50:50", pair))])
+                                      ((name + " 단독", v), (label_of(mate) + " 단독", S[mate]), ("50:50", pair))])
         cut = 2 * n // 3
         p = best(range(cut))
-        later = _mix(v[cut:], S[p][cut:])
         doc.h("5.5 표본 밖 확인", 2)
-        doc.text("앞 %d일에서 고른 상대는 %s 입니다. 뒤 %d일 50:50 손익 %s원, MDD %s원이며 단독은 %s원입니다." % (
-            cut, p, n - cut, won(sum(later)), won(_mdd(later)), won(sum(v[cut:]))))
+        if p is None:
+            doc.text("앞 %d일에서 손익이 플러스인 상대가 없어 확인하지 않았습니다." % cut)
+        else:
+            later = _mix(v[cut:], S[p][cut:])
+            doc.text("앞 %d일에서 고른 상대는 %s 입니다. 뒤 %d일 50:50 손익 %s원, MDD %s원이며 단독은 %s원입니다." % (
+                cut, label_of(p), n - cut, won(sum(later)), won(_mdd(later)), won(sum(v[cut:]))))
     doc.h("5.7 최종 권장", 2)
     doc.text("%s. 설정 변경은 가상 운용으로 먼저 확인하십시오." % verdict)
 
@@ -146,9 +158,11 @@ def make(path, data, other, cond, key, judged=None, filters=None, doc=None):
     wins = []
     for i in range(min(19, n - 1), n):
         ts = tr(range(max(0, i - 19), i + 1))
-        wins.append((dates[i][5:], round(100.0 * sum(t[2] > 0 for t in ts) / len(ts), 1) if ts else 0))
-    graph(line_chart([d for d, _ in wins], [("20일 승률", [w for _, w in wins], "1F4E79"),
-                                           ("50% 기준", [50] * len(wins), "C00000")], "%"), "최근 20일 거래 승률")
+        if ts:                  # 거래가 없는 구간은 승률 0% 가 아니라 빼고 그린다
+            wins.append((dates[i][5:], round(100.0 * sum(t[2] > 0 for t in ts) / len(ts), 1)))
+    if wins:
+        graph(line_chart([d for d, _ in wins], [("20일 승률", [w for _, w in wins], "1F4E79"),
+                                               ("50% 기준", [50] * len(wins), "C00000")], "%"), "최근 20일 거래 승률")
     doc.h("6.2 손실 한도 (60거래일 모의)", 2)
     rnd = random.Random(1)
     runs = [[rnd.choice(v) for _ in range(60)] for _ in range(5000)]
@@ -164,27 +178,25 @@ def make(path, data, other, cond, key, judged=None, filters=None, doc=None):
     doc.save(path)
 
 
-def filter_rows(gate, res, key, dates, folder):
-    """진입 필터를 하나씩 바꿔 다시 재현 -> [(이름, 일손익, 거래)]. 필터 설정은 되돌린다."""
-    labels = ("현재 설정", "개인·지수 동행", "합의 시 지수 역행", "채널 방향", "방향 일치", "다수결 65%", "볼린저 방향")
+def filter_rows(gate, res, info, key, dates, folder):
+    """봇 조건에서 진입 필터를 하나씩 바꿔 다시 재현 -> [(이름, 일손익, 거래)]. 옵션 적용 전 값."""
+    state = info["state"].get(key)
+    if state not in ("ON", "OFF"):          # 메인 전략, 하위 설정이 섞인 조합4개
+        return None
+    labels = ("봇 조건",) + tuple(gate.FILTER_LABELS)
     out = []
-    with gate.LOCK:
-        keep, base = gate.common_filters(), gate.filters_of(key)
-        try:
-            for i, label in enumerate(labels):
-                flags = list(base)
-                if i:
-                    flags[i - 1] = not flags[i - 1]
-                    label += " 적용" if flags[i - 1] else " 해제"
-                gate._set_filters(flags)
-                run = gate.trading_bridge.run_all(res["path"], delay=res["delay"], slip=res["slip"],
-                                                  cache_dir=folder, chase=bool(res.get("chase")))
-                got = [run["recs"].get(d, {}).get(key) for d in dates]
-                if not any(got):
-                    return None
-                c = 1e6 / run["capital"]
-                out.append((label, [(r or {}).get("pnl", 0.0) * c for r in got],
-                            [(t[0], t[1], t[4] * c) for r in got if r for t in r.get("tr", [])]))
-        finally:
-            gate._set_filters(keep)
+    for i, label in enumerate(labels):
+        flags = list(BOT_FILTERS)
+        if i:
+            flags[i - 1] = not flags[i - 1]
+            label += " 적용" if flags[i - 1] else " 해제"
+            if i > 2:
+                label += " (봇에 없음)"
+        run = replay(gate, res, folder, state == "ON", tuple(flags))
+        got = [run["recs"].get(d, {}).get(key) for d in dates]
+        if not any(got):
+            return None
+        c = 1e6 / run["capital"]
+        out.append((label, [(r or {}).get("pnl", 0.0) * c for r in got],
+                    [(t[0], t[1], t[4] * c) for r in got if r for t in r.get("tr", [])]))
     return out

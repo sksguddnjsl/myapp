@@ -792,33 +792,28 @@ def pick_build(app, ui):
             err = None
             try:
                 import reports as report_docx; import reports as report_rank; import analysis as unified
-                other = None
-                try:
-                    other = unified.run_all(res["path"], delay=res["delay"], slip=res["slip"],
-                                            cache_dir=app.user_data_dir, chase=not res.get("chase"))
-                except Exception:
-                    traceback.print_exc()
+                import plan_report
+                info = plan_report.prepare(unified, res, data, app.user_data_dir, app.chase_off,
+                                           app._saved_opts(), app._load_frozen(), keep=single and single[0])
                 dates = [d["date"] for d in data["market"]]
-                cond = "%s ~ %s (%d거래일) · 지연 %s분 · 슬리피지 %s틱 · 수수료 %s · 손익: %s" % (
+                cond = "%s ~ %s (%d거래일) · 지연 %s분 · 슬리피지 %s틱 · 수수료 %s · 손익: 봇 조건 재현" % (
                     dates[0], dates[-1][5:], len(dates), res.get("delay", "-"), res.get("slip", "-"),
-                    report_docx.FEE_TEXT, res.get("source", "-"))
-                full = dict(data, rows=data["rows"] + data.get("night_rows", []) + data.get("hidden_rows", []), chase=bool(res.get("chase")))
+                    report_docx.FEE_TEXT)
                 if single:
                     import solo_report
                     judged = None
                     try:
-                        judged = unified.judge(app._raw(app.trade_full), single[0])
+                        judged = unified.judge(info["raw"], single[0])
                     except Exception:
                         traceback.print_exc()
                     filters = None
                     try:
-                        filters = solo_report.filter_rows(unified, res, single[0], dates, app.user_data_dir)
+                        filters = solo_report.filter_rows(unified, res, info, single[0], dates, app.user_data_dir)
                     except Exception:
                         traceback.print_exc()
-                    solo_report.make(temp, full, other, cond, single[0], judged, filters)
+                    solo_report.make(temp, info, cond, single[0], judged, filters)
                 else:
-                    import plan_report
-                    plan_report.make(temp, full, other, cond)
+                    plan_report.make(temp, info, cond)
             except BaseException as e:
                 traceback.print_exc()
                 err = "%s: %s" % (type(e).__name__, e)

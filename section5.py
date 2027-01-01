@@ -43,25 +43,24 @@ class _Capture:
 
 def _compute(app, key):
     import analysis as gate
+    import plan_report
     import reports
     res = app.trade_res
-    data = res.get("all", res)
-    full = dict(data, rows=data["rows"] + data.get("night_rows", []) + data.get("hidden_rows", []), chase=bool(res.get("chase")))
-    dates = [d["date"] for d in data["market"]]
+    info = plan_report.prepare(gate, res, res.get("all", res), app.user_data_dir, app.chase_off,
+                               app._saved_opts(), app._load_frozen(), keep=key)
+    dates = [d["date"] for d in info["view"]["market"]]
     cond = "%s ~ %s · 지연 %s분 · 슬리피지 %s틱 · 수수료 %s" % (
         dates[0], dates[-1], res.get("delay", "-"), res.get("slip", "-"), reports.FEE_TEXT)
-    got = {"other": None, "judged": None, "filters": None}
-    steps = (("other", lambda: gate.run_all(res["path"], delay=res["delay"], slip=res["slip"],
-                                           cache_dir=app.user_data_dir, chase=not res.get("chase"))),
-             ("judged", lambda: gate.judge(app._raw(app.trade_full), key)),
-             ("filters", lambda: solo_report.filter_rows(gate, res, key, dates, app.user_data_dir)))
+    got = {"judged": None, "filters": None}
+    steps = (("judged", lambda: gate.judge(info["raw"], key)),
+             ("filters", lambda: solo_report.filter_rows(gate, res, info, key, dates, app.user_data_dir)))
     for name, fn in steps:
         try:
             got[name] = fn()
         except Exception:
             traceback.print_exc()
     doc = _Capture()
-    solo_report.make(os.devnull, full, got["other"], cond, key, got["judged"], got["filters"], doc=doc)
+    solo_report.make(os.devnull, info, cond, key, got["judged"], got["filters"], doc=doc)
     return doc.blocks
 
 

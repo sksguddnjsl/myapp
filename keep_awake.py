@@ -14,12 +14,15 @@ _fg_lock = threading.Lock()
 def _foreground(start):
     """계산 스레드가 여럿이어도 서비스는 하나만 켜고, 마지막 계산이 끝나면 끈다. 실패해도 계산은 계속한다.
     켤 때는 화면 스레드에서 불러야 한다(작업 스레드에서는 앱 클래스를 찾지 못한다)."""
-    global _fg_count, _svc
-    with _fg_lock:
+    global _fg_count
+    with _fg_lock:                  # 개수 변경과 켜기·끄기를 한 번에(끝나는 계산이 새 계산의 서비스를 끄지 않게)
         _fg_count = max(0, _fg_count + (1 if start else -1))
-        n = _fg_count
-    if (start and n != 1) or (not start and n != 0):
-        return
+        if (start and _fg_count == 1) or (not start and _fg_count == 0):
+            _service(start)
+
+
+def _service(start):
+    global _svc
     try:
         from kivy.utils import platform
         if platform != "android":

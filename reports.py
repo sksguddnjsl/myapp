@@ -10,9 +10,6 @@ from operator import add, itemgetter, mul, sub
 from statistics import NormalDist, median, pstdev
 from xml.sax.saxutils import escape
 import ranking as strategy_score
-from bisect import bisect_right
-from itertools import combinations
-from statistics import median
 import core
 import traceback
 import analysis as op

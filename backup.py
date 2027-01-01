@@ -42,10 +42,13 @@ def _write(path, blob):
     os.replace(path + ".tmp", path)
 
 
-def code_stamp(here):
-    """trading_bridge.run_all 의 코드 지문과 같은 값. 저장분이 이 앱에서 다시 쓰이는지 확인용."""
+REPLAY_CODE = ("trading_bridge.py", "main_trading.py", "strategies.py")
+
+
+def code_stamp(here, names=REPLAY_CODE):
+    """names 파일 내용의 지문. 기본값은 trading_bridge.run_all 의 코드 지문과 같아 저장분 재사용 확인에 쓴다."""
     chain = hashlib.md5()
-    for n in ("trading_bridge.py", "main_trading.py", "strategies.py"):
+    for n in names:
         for fn in (n, n + "c"):
             try:
                 with open(os.path.join(here, fn), "rb") as f:
