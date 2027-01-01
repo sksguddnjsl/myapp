@@ -1416,8 +1416,7 @@ class BacktestApp(App):
         self.pick_btn.bind(on_release=self.pick_file)
         card.add_widget(self.pick_btn)
         keep_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
-        for label, fn in (("빠른 엑셀저장", self.copy_quick), ("저장분 백업", self.backup_now),
-                          ("저장분 불러오기", self.pick_backup)):
+        for label, fn in (("엑셀 저장", self.save_excel), ("저장분 불러오기", self.pick_backup)):
             b = _btn(label, C_BTN, radius=10, font_size=sp(13))
             b.bind(on_release=fn)
             keep_row.add_widget(b)
@@ -1580,17 +1579,21 @@ class BacktestApp(App):
         bar.add_widget(self.run_slot)
         frame.add_widget(bar)
         sm.bind(current=lambda *_: self._bar_state())
+        self.sec5_from = "main"
+        for b in (self.run_btn, self.trade_run):        # 분석 화면에서 실행하면 이전 화면으로 돌아가 계산
+            b.bind(on_release=lambda *_: self.close_section5())
         self._bar_state()
         self._page = page
         return frame
 
     def _bar_state(self):
-        on_detail = self.sm.current == "detail"
-        on_trade = self.sm.current in ("trading", "tdetail", "rank", "rankpick")
+        cur = self.sec5_from if self.sm.current == "sec5" else self.sm.current
+        on_detail = cur == "detail"
+        on_trade = cur in ("trading", "tdetail", "rank", "rankpick")
         self.home_btn.set_active(not on_detail and not on_trade)
-        self.trade_btn.set_active(on_trade and self.sm.current not in ("rank", "rankpick"))
-        self.pick_nav.set_active(self.sm.current == "rankpick")
-        self.rank_btn.set_active(self.sm.current == "rank")
+        self.trade_btn.set_active(on_trade and cur not in ("rank", "rankpick"))
+        self.pick_nav.set_active(cur == "rankpick")
+        self.rank_btn.set_active(cur == "rank")
         self.run_slot.clear_widgets()
         self.run_slot.add_widget(self.trade_run if on_trade else self.run_btn)
         self._range_refresh()
@@ -3017,7 +3020,15 @@ class BacktestApp(App):
         self.sm.transition.direction = "right"
         self.sm.current = "main"
 
+    def close_section5(self):
+        if self.sm.current == "sec5":
+            self.sm.transition.direction = "right"
+            self.sm.current = self.sec5_from
+
     def _on_key(self, window, key, *args):
+        if key == 27 and self.sm.current == "sec5":
+            self.close_section5()
+            return True
         if key == 27 and self.sm.current == "rankpick":
             self.sm.transition.direction = "right"
             self.sm.current = "rank"
@@ -4180,9 +4191,16 @@ class BacktestApp(App):
             self.set_status(text)
         Popup(title="알림", content=_wrap(text, 13, (1, 1, 1, 1)), size_hint=(0.9, 0.35)).open()
 
-    def copy_quick(self, *_):
-        """필터_·검토_ 시트를 뺀 매일용 저장."""
-        self.copy_result(quick=True)
+    def save_excel(self, *_):
+        """빠른 저장과 전체 저장 중 하나를 고른다."""
+        from kivy.uix.popup import Popup
+        box = _column(spacing=8, padding=dp(8))
+        pop = Popup(title="엑셀 저장", title_font=FONT, content=box, size_hint=(0.9, None), height=dp(210))
+        for label, quick in (("빠른 저장 (매일용)", True), ("전체 저장 (상세·검토·필터 포함)", False)):
+            b = _btn(label, C_BTN, radius=10, font_size=sp(13), size_hint_y=None, height=dp(46))
+            b.bind(on_release=lambda w, q=quick: (pop.dismiss(), self.copy_result(quick=q)))
+            box.add_widget(b)
+        pop.open()
 
     def copy_result(self, *_, quick=False):
         """옵션 모두 ON / 모두 OFF 를 전체 전략으로 새로 계산해 엑셀 하나로 저장한다."""
@@ -4518,43 +4536,6 @@ class BacktestApp(App):
     def _hold(self, on):
         for b in (self.run_btn, self.trade_run, self.copy_btn):
             b.disabled = on
-
-    def backup_now(self, *_):
-        if self._busy():
-            self._notice("계산이 끝난 뒤 백업하세요")
-            return
-        copy_off = self.copy_btn.disabled
-        self._hold(True)
-        self.set_status("저장분 백업 중...")
-        temp = os.path.join(self.user_data_dir, "backup.zip")
-
-        def finish(n, err):
-            self._hold(False)
-            self.copy_btn.disabled = copy_off
-            self.set_status("")
-            if err:
-                self._notice("백업 실패: %s" % err)
-                return
-            if not n:
-                self._notice("백업할 저장분이 없습니다. 실행이나 엑셀저장으로 계산한 뒤 백업하세요")
-                return
-            target = self._put_backup(temp)
-            if target:
-                self._notice("저장분을 백업했습니다\n%s" % target)
-                return
-            self._export = (temp, backup.NAME + ".zip", "")
-            if not (platform == "android" and self._ask_save(backup.NAME + ".zip")):
-                self._notice("백업 실패: 다운로드 폴더에 쓸 수 없습니다")
-
-        def work():
-            n, err = 0, None
-            try:
-                n = backup.make(self.user_data_dir, temp)
-            except Exception as e:
-                traceback.print_exc()
-                err = "%s: %s" % (type(e).__name__, e)
-            Clock.schedule_once(lambda dt: finish(n, err))
-        threading.Thread(target=work, daemon=True).start()
 
     def pick_backup(self, *_):
         if self._busy():

@@ -545,20 +545,10 @@ def keep_build(app, ui):
         from kivy.core.window import Window      # 첫 진입 때는 root.width 가 아직 정해지지 않아 화면 폭을 쓴다
         root.add_widget(ui["make_table"](list(head), [list(r) for r in rows], widths, fit=Window.width - dp(32)))
 
-    def save():
-        """메인화면 '엑셀로 저장'과 같은 전체 검토 자료를 저장한다."""
-        if not app.trade_res:
-            app._notice("저장할 결과가 없습니다. 먼저 실행해 주세요.")
-            return
-        app.copy_result()
-
     def draw():
         root.clear_widgets()
         root.add_widget(text("랭킹 유지 점검", 20, ui["C_TEAL"], bold=True, h=32))
         chips("top", TOPS, "TOP %d")
-        b = btn("엑셀 저장", ui["C_BTN"], radius=10, font_size=sp(13))
-        b.bind(on_release=lambda *_: save())
-        root.children[0].add_widget(b)          # TOP 5 · TOP 10 옆
         exclude_chips(ui, root, draw)
         if not app.trade_res:
             root.add_widget(wrap("전체전략 화면에서 먼저 실행해 주세요.", 13, ui["C_MUTED"]))
