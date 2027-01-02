@@ -36,7 +36,7 @@ CHOICES = (GRID[0][1],                                  # 화면에서 누를 �
            (None, 2, 3),
            (None, 30, 60))
 
-def _filter(trades, opt, base):
+def _filter(trades, opt, base, cost=None):
     """하루 거래 [상품, 진입, 청산, 수량, 손익] 중 옵션을 지키는 것만."""
     side, start, end, most, stop, streak, wait = opt
     mins = lambda s: int(s[:2]) * 60 + int(s[3:5])
@@ -48,9 +48,13 @@ def _filter(trades, opt, base):
             continue
         if most and len(out) >= most:
             break
-        if stop and sum(x[4] for x in out if x[2] <= t[1]) <= -base * stop / 100:
-            continue
         past = sorted((x for x in out if x[2] <= t[1]), key=lambda x: x[2])
+        if stop and past:      # 봇과 같이: 청산 끝난 거래 원가의 최댓값 기준(원가 기록이 없으면 전체 금액)
+            trips = {}
+            for x in past:
+                trips[x[0], x[1]] = trips.get((x[0], x[1]), 0.0) + (cost or {}).get("%s|%s|%s" % tuple(x[:3]), base)
+            if sum(x[4] for x in past) <= -max(trips.values()) * stop / 100:
+                continue
         if streak and any(all(x[4] < 0 for x in past[i:i + streak]) for i in range(len(past) - streak + 1)):
             continue
         if wait and any(x[4] < 0 and x[0] == t[0] and mins(t[1]) - mins(x[2]) < wait for x in past):
@@ -72,12 +76,12 @@ def filter_day(day, key, opt, base):
     if opt == DEFAULT:
         return day.get(key, {}).get("tr", [])
     if "raw" in day.get(key, {}):                # 옵션으로 막힌 신호는 매수 횟수에 넣지 않는다
-        return tb._limit(key, _filter(day[key]["raw"], opt, base))
+        return tb._limit(key, _filter(day[key]["raw"], opt, base, day[key].get("cost")))
     if key == "s15" and all(k in day for k in LEGS):
-        return [[t[0], t[1], t[2], t[3] / 4, t[4] / 4] for k in LEGS for t in _filter(day[k]["tr"], opt, base)]
+        return [[t[0], t[1], t[2], t[3] / 4, t[4] / 4] for k in LEGS for t in _filter(day[k]["tr"], opt, base, day[k].get("cost"))]
     if key == "s15" or key.startswith("sw"):          # 합친 기록: 거래 하나씩 판단하는 옵션(상품·시간)만
         opt = opt[:3] + DEFAULT[3:]
-    return _filter(day.get(key, {}).get("tr", []), opt, base)
+    return _filter(day.get(key, {}).get("tr", []), opt, base, day.get(key, {}).get("cost"))
 
 def optimize(result, key, mdd_ratio=MDD_RATIO):
     """앞 2/3 기간에서 MDD 가 상한(기본 MDD x mdd_ratio) 이내인 옵션 중 총손익 최대. 뒤 1/3 은 확인용으로만 쓴다."""
@@ -333,6 +337,8 @@ def judge(data, key):
 def resolve(data, key, saved=None, frozen=None):
     """(옵션, 출처). 저장값도 기준을 통과해야 적용.
     frozen = {키: [옵션, 채택 때 마지막 날짜]}. 한 번 채택하면 다시 고르지 않고, 이후 새 날짜로만 확인한다."""
+    if key in data.get("hold", {}):      # 최소보유를 바꾼 기록에는 고정값을 쓰지도 남기지도 않는다
+        frozen = None
     pre = ""
     if saved is not None:
         saved = tuple(saved)
@@ -686,12 +692,26 @@ def run_all(*a, **k):
                 other = trading_bridge.run_all(*a, **k)
             finally:
                 _set_filters(common)
+            errors = other.get("errors") or {}
+            failed = {x: errors[x] for x in keys if x in errors}
+            if "s15/amom" in errors:
+                failed.update({x: errors["s15/amom"] for x in keys & set(LEGS)})
+            if failed:              # 공통 필터 값이 대신 남지 않게 빼고 오류로 알린다
+                if failed.keys() & set(LEGS):
+                    failed["s15"] = next(failed[x] for x in LEGS if x in failed)
+                gone = lambda x: x in failed or ("_h" in x and x.split("_h")[0] in failed) or (
+                    x.startswith("f_") and x[2:] in failed)
+                res["recs"] = {d: {x: v for x, v in r.items() if not gone(x)} for d, r in res["recs"].items()}
+                for part in ("rows", "night_rows"):
+                    if part in res:
+                        res[part] = [r for r in res[part] if r["key"] not in failed]
+                res["errors"] = dict(res.get("errors") or {}, **failed)
             for d, recs in res["recs"].items():
                 recs.update({x: v for x, v in other["recs"].get(d, {}).items()
                              if x in keys or ("_h" in x and x.split("_h")[0] in keys)})
             for part in ("rows", "night_rows"):
                 if part in res:
-                    new = {r["key"]: r for r in other.get(part, []) if r["key"] in keys}
+                    new = {r["key"]: r for r in other.get(part, []) if r["key"] in keys and r["key"] not in errors}
                     res[part] = [new.get(r["key"], r) for r in res[part]]
         if any(keys & set(LEGS) for keys in groups.values()):
             _remix_legs(res)
@@ -732,13 +752,14 @@ def pick_filters(path, delay, slip, chase, cache_dir=None, progress=None, start=
                     continue
                 off, on = _base(base, k), _base(dict(other, market=base["market"]), k)
                 n = list(map(len, _trades(dict(other, market=base["market"]), k)))
-                if not (enough(n) and selects(on, off, gap) and passes(on, off, gap)):
+                if not (enough(n, 2) and selects(on, off, gap)):      # 선정은 전반·중반만
                     continue
                 score = sum(thirds(on)[:2]) - sum(thirds(off)[:2])
                 if k not in best or score > best[k][0]:
-                    best[k] = (score, i, flags)
-    chosen = {k: v[2] for k, v in best.items()}
-    notes = [(names[k], FILTER_LABELS[i], flags[i]) for k, (_s, i, flags) in best.items()]
+                    best[k] = (score, i, flags, enough(n) and passes(on, off, gap))
+    # 후반 확인에 실패하면 다른 후보로 다시 고르지 않는다(judge 와 같은 원칙)
+    chosen = {k: v[2] for k, v in best.items() if v[3]}
+    notes = [(names[k], FILTER_LABELS[i], flags[i]) for k, (_s, i, flags, ok) in best.items() if ok]
     return chosen, notes
 
 
@@ -778,6 +799,8 @@ def build(path, want, delay, slip, chase, cache_dir=None, progress=None, off=(),
         if flag not in runs:
             say = (lambda s: progress(("추격금지 " if flag else "") + s)) if progress else None
             runs[flag] = run_all(path, progress=say, delay=delay, slip=slip, cache_dir=cache_dir, chase=flag)
+        if apply:                    # 상세·순위 화면과 같게 채택한 최소보유를 반영
+            runs[flag] = with_hold(runs[flag])
         return runs[flag]
 
     def chosen(r, key):

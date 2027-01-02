@@ -758,10 +758,13 @@ def pick_build(app, ui):
         from kivy.clock import Clock
         from kivy.uix.popup import Popup
         res, amount = app.trade_res, app.trade_amount
+        if not single and "base" in res:
+            app._notice("전략 탐색·검증 리포트는 매매옵션을 끄고 전체전략을 다시 실행한 뒤 저장해 주세요.")
+            return
         popup = Popup(title="레포트 작성 중", content=wrap("통계 검정과 필터 검증까지 계산합니다. 몇 분 걸릴 수 있습니다.", 13, (1, 1, 1, 1)),
                       size_hint=(0.9, 0.3), auto_dismiss=False)
         popup.open()
-        name = "전략_상세분석_리포트_%s.docx" % datetime.now().strftime("%Y-%m-%d_%H%M")
+        name = "전략_탐색검증_리포트_%s.docx" % datetime.now().strftime("%Y-%m-%d_%H%M")
         temp = os.path.join(app.user_data_dir, "report.docx")
         if single:
             title = single[1].replace("/", "_").replace(" ", "")
@@ -805,13 +808,59 @@ def pick_build(app, ui):
                         errors["filters"] = "%s: %s" % (type(e).__name__, e)
                     solo_report.make(temp, info, cond, single[0], judged, filters, errors=errors)
                 else:
-                    plan_report.make(temp, info, cond)
+                    import guide_report      # 전략 탐색·검증 프롬프트 V2 규격
+                    guide_report.make(temp, info, cond)
             except BaseException as e:
                 traceback.print_exc()
                 err = "%s: %s" % (type(e).__name__, e)
             Clock.schedule_once(lambda dt: finish(err))
 
         keep_awake.Thread(target=work, daemon=True).start()
+
+    def freeze():
+        """가장 최근 리포트의 후보를 확인받아 확정 판정 대상으로 동결한다."""
+        from kivy.uix.popup import Popup
+        from kivy.uix.scrollview import ScrollView
+        try:
+            import guide_report
+            plan = guide_report.freeze_candidates(app.user_data_dir, replace=True, dry=True)
+        except Exception as e:
+            traceback.print_exc()
+            app._notice("후보 동결: %s" % e)
+            return
+        titles = (("동결", "새로 동결"), ("교체", "교체하면 확정 구간이 새로 시작"), ("유지", "이미 동결(그대로)"))
+        lines = []
+        for key, title in titles:
+            if plan[key]:
+                lines += ["[%s %d건]" % (title, len(plan[key]))] + plan[key]
+        box = ui["BoxLayout"](orientation="vertical", spacing=dp(8))
+        view = ScrollView(do_scroll_x=False)
+        inner = ui["BoxLayout"](orientation="vertical", size_hint_y=None)
+        inner.bind(minimum_height=inner.setter("height"))
+        inner.add_widget(wrap("\n".join(lines), 13, (1, 1, 1, 1)))
+        view.add_widget(inner)
+        box.add_widget(view)
+        popup = Popup(title="후보 동결", content=box, size_hint=(0.92, 0.85))
+
+        def run(replace):
+            popup.dismiss()
+            try:
+                got = guide_report.freeze_candidates(app.user_data_dir, replace=replace)
+                app._notice("동결 %d건 · 교체 %d건. 확정 판정은 다음 거래일 자료부터입니다." % (len(got["동결"]), len(got["교체"])))
+            except Exception as e:
+                traceback.print_exc()
+                app._notice("후보 동결 실패: %s" % e)
+
+        choices = []
+        if plan["동결"]:
+            choices.append(("빈 칸만 동결", lambda: run(False)))
+        if plan["교체"]:
+            choices.append(("교체까지 동결", lambda: run(True)))
+        for label, fn in choices + [("닫기", popup.dismiss)]:
+            line = ui["BoxLayout"](size_hint_y=None, height=dp(44))
+            button(line, label, ui["C_BLUE"] if label != "닫기" else ui["C_BTN"], fn)
+            box.add_widget(line)
+        popup.open()
 
     def choose(data, k):
         """전략을 고르면 그 전략의 종합레포트를 만든다."""
@@ -843,6 +892,11 @@ def pick_build(app, ui):
             button(bar, "TOP %d" % t, ui["C_BLUE"] if t == state["top"] else ui["C_BTN"],
                    lambda t=t: (state.update(top=t), draw()))
         exclude_chips(ui, root, draw)
+        daily = ui["BoxLayout"](size_hint_y=None, height=dp(40))
+        root.add_widget(daily)
+        daily.spacing = dp(6)
+        button(daily, "일봉 CSV 불러오기", ui["C_BTN"], app.pick_daily)
+        button(daily, "후보 동결", ui["C_BTN"], freeze)
         if not app.trade_res:
             root.add_widget(wrap("전체전략 화면에서 먼저 실행해 주세요.", 13, ui["C_MUTED"]))
             return

@@ -4180,7 +4180,7 @@ def _ambig_save() -> None:
         with _ambig_lock:
             snap = {sym: {"qty": r.get("qty"), "ts": r.get("ts"), "reason": r.get("reason"),
                           "since": (r["since"].isoformat() if hasattr(r.get("since"), "isoformat") else None),
-                          "warned_ts": r.get("warned_ts", 0.0)}
+                          "warned_ts": r.get("warned_ts", 0.0), "found": r.get("found")}
                     for sym, r in _ambig_buys.items()}
         _atomic_write_json(AMBIG_STATE_FILE, snap, fsync=True, ensure_ascii=False)
     except Exception as e:
@@ -4208,7 +4208,7 @@ def _ambig_load_once() -> None:
                     pass
                 _ambig_buys[sym] = {"qty": int(r.get("qty") or 0), "ts": float(r.get("ts") or time.time()),
                                     "since": since, "reason": r.get("reason") or "복원",
-                                    "warned_ts": float(r.get("warned_ts") or 0.0)}
+                                    "warned_ts": float(r.get("warned_ts") or 0.0), "found": r.get("found")}
         if _ambig_buys:
             logger.warning(f"[주문복구] 재시작 전 접수 불명 매수 {list(_ambig_buys)} 복원 - 확인될 때까지 보류")
     except Exception as e:
@@ -4260,6 +4260,12 @@ def _ambig_buy_blocked(kis, symbol: str, label: str) -> bool:
     if not rec:
         return False
     age = time.time() - rec["ts"]
+    if rec.get("found"):      # 뒤늦게 확인된 매수: 원장에 없으므로 '원장 리셋'(또는 계좌 전량청산) 전에는 풀지 않는다
+        if time.time() - float(rec.get("warned_ts") or 0) >= AMBIG_WARN_EVERY_SEC:
+            rec["warned_ts"] = time.time()
+            notify_alert("error", f"{symbol} 매수 차단 중 - 주문 {rec['found']} {rec['qty']}주가 원장에 없습니다. 잔고 확인 후 '원장 리셋'")
+            _ambig_save()
+        return True
     try:
         order = kis.find_recent_order(symbol, "buy", rec["qty"], rec["since"])
     except Exception as e:
@@ -4272,10 +4278,10 @@ def _ambig_buy_blocked(kis, symbol: str, label: str) -> bool:
         return True
     if order is not None:
         with _ambig_lock:
-            _ambig_buys.pop(symbol, None)
+            rec["found"], rec["warned_ts"] = str(order.odno), time.time()
         _ambig_save()
-        logger.error(f"[{label}] {symbol} 불명 매수가 뒤늦게 주문내역에서 확인됨(주문 {order.odno}) - 원장 미반영, 이번 매수는 보류")
-        notify_alert("error", f"{symbol} 접수 여부 불명이던 매수 {rec['qty']}주가 주문 {order.odno}로 확인됨 - 원장에 반영되지 않았으니 잔고 확인 필요")
+        logger.error(f"[{label}] {symbol} 불명 매수가 뒤늦게 주문내역에서 확인됨(주문 {order.odno}) - 원장 미반영, '원장 리셋' 전까지 매수 보류")
+        notify_alert("error", f"{symbol} 접수 여부 불명이던 매수 {rec['qty']}주가 주문 {order.odno}로 확인됨 - 원장에 반영되지 않았습니다. 잔고 확인 후 '원장 리셋'을 눌러야 이 종목을 다시 매수합니다")
         return True
     if age >= AMBIG_RELEASE_SEC:
         with _ambig_lock:
@@ -4285,6 +4291,32 @@ def _ambig_buy_blocked(kis, symbol: str, label: str) -> bool:
         notify_alert("warning", f"{symbol} 접수 여부 불명 매수가 {int(age // 60)}분간 주문내역에 없어 매수 보류를 해제했습니다")
         return False
     return True
+
+
+def _ambig_unresolved(symbol: str) -> bool:
+    """접수 여부를 아직 모르는 매수가 있는가(확인된 것은 계좌 잔고에 이미 들어 있어 매도 판정에는 지장이 없다)."""
+    with _ambig_lock:
+        r = _ambig_buys.get(symbol)
+    return bool(r) and not r.get("found")
+
+
+def _ambig_release_sold(kis, outcomes) -> None:
+    """계좌 전량청산으로 보유가 0 이 된 종목은 늦게 확인된 매수의 차단을 푼다."""
+    for symbol, ok in outcomes:
+        with _ambig_lock:
+            found = (_ambig_buys.get(symbol) or {}).get("found")
+        if not (ok and found):
+            continue
+        try:
+            if get_holding_qty(kis, symbol, force=True) > 0:
+                continue
+        except Exception as e:
+            logger.warning(f"[주문복구] {symbol} 잔고 확인 실패 - 매수 차단 유지: {e}")
+            continue
+        with _ambig_lock:
+            _ambig_buys.pop(symbol, None)
+        _ambig_save()
+        logger.warning(f"[주문복구] {symbol} 계좌 전량청산 확인 - 늦게 확인된 매수의 차단 해제")
 
 
 def _unresolved_buy_exists(kis) -> bool:
@@ -4351,6 +4383,8 @@ def sell_all(kis, symbol: str, label: str,
     if max_qty is not None and qty > max_qty:
         logger.info(f"[{label}] {symbol} 계좌 매도가능 {qty}주 중 이 전략 몫 {max_qty}주만 매도")
         qty = max_qty
+    if result is not None:      # 보유 중인데 매도가능수량이 모자라 이번에 못 내는 수량(원장에서 지우면 안 된다)
+        result["locked"] = max(0, (holding_qty if max_qty is None else min(holding_qty, max_qty)) - qty)
 
     # ⭐ 2026-08-01: 대시보드 체결현황 카드(notify_trade)에 가격을 보여주려면
     # 필요 - 기존엔 이 함수에 가격 조회 자체가 없어 price=None이 항상 전송됐다.
@@ -4499,7 +4533,7 @@ def buy_fixed_qty(kis, symbol: str, qty: int, label: str, tag: str = "",
 
     # ⭐ 패치: 이전에 접수 여부가 불명했던 매수가 이 종목에 남아 있으면 같은 매수를 다시 내지 않는다.
     if _ambig_buy_blocked(kis, symbol, label):
-        logger.warning(f"[{label}] {symbol} {qty}주 매수 보류 - 접수 여부 불명 매수가 확인되지 않음")
+        logger.warning(f"[{label}] {symbol} {qty}주 매수 보류 - 접수 여부 불명 매수 확인 필요")
         if result is not None:
             result.update({"qty": qty, "price": current_price, "filled": False, "ambiguous": True})
         return False
@@ -7140,9 +7174,8 @@ def _resolve_unsure_sells(kis) -> None:
             if own > 0:
                 if any(p.get("sym_key") == sym_key for p in ledger.get("pending") or []):
                     continue
-                with _ambig_lock:
-                    if symbol in _ambig_buys:
-                        continue
+                if _ambig_unresolved(symbol):
+                    continue
                 acct = get_holding_qty(kis, symbol, force=True)
                 want = min(int(rec["qty"]), own)
                 if acct <= 0:
@@ -7221,8 +7254,7 @@ def _sell_guard(kis, key: str, sym_key: str, symbol: str, qty: int, settle: bool
                              if p.get("key") == k and p.get("sym_key") == sym_key and p.get("side") == "sell")
             others += max(0, int(ledger["strategies"][k][sym_key]["qty"]) - unrecorded
                           - int((_unsure_sells.get(_unsure_key(k, sym_key)) or {}).get("qty") or 0))
-        with _ambig_lock:
-            busy = symbol in _ambig_buys
+        busy = _ambig_unresolved(symbol)
         busy = busy or any(p.get("sym_key") == sym_key for p in ledger.get("pending") or []) \
             or any(u[2] == sym_key for u in _unsure_sells)
         _sell_free[(key, sym_key)] = None if busy else acct - others     # 접수 불명 판정의 기준값
@@ -9044,7 +9076,9 @@ def _total_exposure_krw(kis, ledger: dict, fallback_px: float) -> float:
             except Exception as e:
                 logger.warning(f"[보유한도] {symbol} 계좌 보유 조회 실패 - 원장 수량만 사용: {e}")
         with _ambig_lock:
-            ambig_q = int((_ambig_buys.get(symbol) or {}).get("qty") or 0)
+            rec = _ambig_buys.get(symbol) or {}
+        counted = rec.get("found") and LIMIT_COUNT_ACCOUNT_HOLDINGS and not DRY_RUN      # 계좌 보유분에 이미 포함
+        ambig_q = 0 if counted else int(rec.get("qty") or 0)
         qty_total += pend_rem[sym_key] + ambig_q
         if qty_total <= 0:
             continue
@@ -9300,11 +9334,12 @@ def _run_strategy_trade(kis, key: str, direction: str, prev_value, current_value
         if ok and res.get("filled"):
             _ledger_record_fill(ledger, key, sym_key, "sell", res)
             sold = int(res.get("qty") or 0)
-            if sold < want:
-                logger.warning(f"[원장] {name} {sym_key} 원장 {want}주보다 계좌 매도수량 {sold}주가 적음 - 차이 {want - sold}주 원장 정리")
-                _ledger_drop(ledger, key, sym_key, want - sold)
+            locked = int(res.get("locked") or 0)
+            if want - sold - locked > 0:
+                logger.warning(f"[원장] {name} {sym_key} 원장 {want}주보다 계좌 보유가 적음 - 차이 {want - sold - locked}주 원장 정리")
+                _ledger_drop(ledger, key, sym_key, want - sold - locked)
             _save_strategy_ledger(ledger)
-            return want >= need
+            return want >= need and not locked
         if res.get("odno"):
             _register_pending(ledger, key, sym_key, "sell", res)
         elif res.get("ambiguous"):      # ⭐ v5.25: 접수 불명 알림이 이미 나갔다 - "주문 실패" 알림으로 덮어쓰지 않는다
@@ -9453,6 +9488,14 @@ def _ledger_reset_to_account(kis) -> str:
     _ledger_broken_ack()
     _unsure_sells.clear()
     _unsure_save()
+    _ambig_load_once()
+    with _ambig_lock:
+        freed = [s for s, r in _ambig_buys.items() if r.get("found")]
+        for s in freed:
+            _ambig_buys.pop(s)
+    if freed:
+        _ambig_save()
+        fixed.append(", ".join(freed) + " 늦게 확인된 매수의 차단 해제(계좌 보유분은 직접 확인)")
     if broken:
         fixed.insert(0, "손상된 원장을 빈 원장으로 다시 만듦 - 계좌 보유분은 전략이 관리하지 않으니 직접 확인")
     if fixed:
@@ -9868,14 +9911,16 @@ def _handle_idx_momentum_trade(kis, index_value, cfg: dict, state: dict, trading
             if ok and res.get("filled"):
                 _ledger_record_fill(ledger, IDX_MOMENTUM_KEY, "inverse", "sell", res)
                 sold = int(res.get("qty") or 0)
-                if sold < holding_qty:
-                    logger.warning(f"[원장] {name} inverse 원장 {holding_qty}주보다 계좌 매도수량 {sold}주가 적음 - "
-                                   f"차이 {holding_qty - sold}주 원장 정리")
-                    _ledger_drop(ledger, IDX_MOMENTUM_KEY, "inverse", holding_qty - sold)
+                locked = int(res.get("locked") or 0)
+                gone = holding_qty - sold - locked
+                if gone > 0:
+                    logger.warning(f"[원장] {name} inverse 원장 {holding_qty}주보다 계좌 보유가 적음 - 차이 {gone}주 원장 정리")
+                    _ledger_drop(ledger, IDX_MOMENTUM_KEY, "inverse", gone)
                 _save_strategy_ledger(ledger)
-                im["entry_high"] = None
-                if IDX_MOMENTUM_REARM_AFTER_EXIT:
-                    im["day_low"] = index_value
+                if not locked:          # 못 판 수량이 있으면 청산선을 유지해 다시 시도
+                    im["entry_high"] = None
+                    if IDX_MOMENTUM_REARM_AFTER_EXIT:
+                        im["day_low"] = index_value
             elif res.get("odno"):
                 _register_pending(ledger, IDX_MOMENTUM_KEY, "inverse", "sell", res)
             elif res.get("ambiguous"):
@@ -10171,11 +10216,12 @@ def _b8b_close(kis, cur_dir: int, why: str, key: str = B8B_KEY, part_qty: Option
     if ok and res.get("filled"):
         _ledger_record_fill(ledger, key, sym_key, "sell", res)
         sold = int(res.get("qty") or 0)
-        if sold < qty:
-            logger.warning(f"[원장] {name} {sym_key} 원장 {qty}주보다 계좌 매도수량 {sold}주가 적음 - 차이 {qty - sold}주 원장 정리")
-            _ledger_drop(ledger, key, sym_key, qty - sold)
+        locked = int(res.get("locked") or 0)
+        if qty - sold - locked > 0:
+            logger.warning(f"[원장] {name} {sym_key} 원장 {qty}주보다 계좌 보유가 적음 - 차이 {qty - sold - locked}주 원장 정리")
+            _ledger_drop(ledger, key, sym_key, qty - sold - locked)
         _save_strategy_ledger(ledger)
-        return qty >= need              # 일부만 팔았으면 청산 미완료
+        return qty >= need and not locked      # 일부만 팔았으면 청산 미완료
     if res.get("odno"):
         _register_pending(ledger, key, sym_key, "sell", res)
     elif res.get("ambiguous"):          # ⭐ v5.25
@@ -15595,8 +15641,9 @@ def _xadd_order(kis, side: str, sym_key: str, qty: int, why: str, label: str):
     if ok and res.get("filled"):
         _ledger_record_fill(ledger, XADD_KEY, sym_key, side, res)
         done = int(res.get("qty") or 0)
-        if side == "sell" and done < qty:
-            _ledger_drop(ledger, XADD_KEY, sym_key, qty - done)
+        gone = qty - done - int(res.get("locked") or 0)
+        if side == "sell" and gone > 0:
+            _ledger_drop(ledger, XADD_KEY, sym_key, gone)
         _save_strategy_ledger(ledger)
         px = res.get("price")
         return True, done, (float(px) if px else None)
@@ -16405,6 +16452,21 @@ def _settle_ledger_after_liquidation(outcomes: dict) -> None:
     계좌가 그 종목 보유가 없었는데 원장에만 수량이 남아 있으면(수동 매도 등) 손익 없이 정리한다."""
     ledger = _load_strategy_ledger()
     for sym_key, (ok, res) in outcomes.items():
+        if res.get("unsold"):      # 일부만 팔림: 판 만큼만 원장에 반영하고 나머지는 남긴다
+            price = res.get("price") or _liq_price_hint.get(sym_key) or _last_prices.get(sym_key)
+            left = int(res.get("qty") or 0)
+            for key in ALL_LEDGER_KEYS:
+                q = min(left, ledger["strategies"][key][sym_key]["qty"])
+                if q <= 0:
+                    continue
+                if price:
+                    _ledger_sell(ledger, key, sym_key, q, price)
+                else:
+                    _ledger_drop(ledger, key, sym_key, q)
+                left -= q
+            _liq_price_hint.pop(sym_key, None)
+            (ledger.get("liq") or {}).pop(sym_key, None)      # 같은 주문을 두 번 반영하지 않는다
+            continue
         if not ok or not res.get("filled", True):
             continue
         # 이전 시도에서 낸 청산 주문(미확인 후 체결)이 있었는지. 없는데 이번에도 팔 게 없었다면 수동 매도 등으로 이미 비어 있던 것이다.
@@ -16441,6 +16503,16 @@ def _settle_ledger_after_liquidation(outcomes: dict) -> None:
     _save_strategy_ledger(ledger)
 
 
+def _liq_unsold(sym_key: str, res: dict) -> int:
+    """매도가능수량 부족으로 이번 청산에서 못 판 원장 수량(체결 확인된 경우만)."""
+    locked = int(res.get("locked") or 0)
+    if locked <= 0 or not res.get("filled") or DRY_RUN:
+        return 0
+    led = _load_strategy_ledger()
+    total = sum(led["strategies"][k][sym_key]["qty"] for k in ALL_LEDGER_KEYS)
+    return max(0, min(locked, total - int(res.get("qty") or 0)))
+
+
 def _liquidate_symbol(kis, symbol: str, sym_key: str, label: str):
     """종목 하나를 전량 시장가 청산한다. (성공여부, result)를 돌려준다.
     ⭐ 이전에 낸 청산 주문이 아직 체결 대기 중이면(동시호가 15:30 체결 등) 다시 주문하지 않고 그 주문의 체결을
@@ -16458,9 +16530,11 @@ def _liquidate_symbol(kis, symbol: str, sym_key: str, label: str):
                 logger.warning(f"[{label}] 청산 주문 {rec['odno']} 조회 실패: {e}")
             if r and r.get("filled"):
                 res.update({"qty": int(r.get("filled_qty") or rec.get("qty") or 0),
-                            "price": r.get("avg_price") or rec.get("price"), "filled": True})
+                            "price": r.get("avg_price") or rec.get("price"), "filled": True,
+                            "locked": int(rec.get("locked") or 0)})
                 logger.info(f"[{label}] 이전 청산 주문 {rec['odno']} 체결 확인({res['qty']}주 @ {res['price']})")
-                return True, res
+                res["unsold"] = _liq_unsold(sym_key, res)
+                return not res["unsold"], res
             if r and r.get("closed"):
                 # ⭐ 패치: 취소/거부로 끝난 청산 주문은 기다려도 체결되지 않는다 - 잔고를 다시 확인해 바로 재제출
                 logger.warning(f"[{label}] 청산 주문 {rec['odno']} 취소/거부로 종료(체결 {r.get('filled_qty')}주) - 잔고 확인 후 재제출")
@@ -16483,10 +16557,16 @@ def _liquidate_symbol(kis, symbol: str, sym_key: str, label: str):
     if not ok and res.get("odno") and int(res.get("qty") or 0) > 0 and not DRY_RUN:
         ledger = _load_strategy_ledger()
         ledger.setdefault("liq", {})[sym_key] = {"odno": res["odno"], "qty": int(res["qty"]),
-                                                 "price": res.get("price"), "ts": time.time()}
+                                                 "price": res.get("price"), "ts": time.time(),
+                                                 "locked": int(res.get("locked") or 0)}
         _save_strategy_ledger(ledger)
         if res.get("price"):
             _liq_price_hint[sym_key] = res["price"]
+    if ok:
+        res["unsold"] = _liq_unsold(sym_key, res)
+        if res["unsold"]:
+            logger.warning(f"[{label}] {symbol} {res['unsold']}주는 매도가능수량 부족으로 남음 - 다음 루프에서 재시도")
+            ok = False
     return ok, res
 
 
@@ -16576,6 +16656,8 @@ def intraday_final_liquidation(kis) -> None:
         _push_strategy_summary()
     except Exception as e:
         logger.error(f"[원장] 종가청산 정산 실패(매매에는 영향 없음): {e}")
+    if not LIQUIDATE_LEDGER_ONLY and not DRY_RUN:
+        _ambig_release_sold(kis, [(INVERSE_SYMBOL, ok_inv), (KOSPI200_SYMBOL, ok_k200)])
     if ok_inv and ok_k200 and _unresolved_buy_exists(kis):
         # ⭐ 패치: 미확정/접수 여부 불명 매수가 남아 있으면 나중에 체결돼 오버나이트로 남을 수 있다.
         # 완료 표시를 보류해 다음 루프에서 정산·재청산을 계속한다(INTRADAY_LIQ_RETRY_END_TIME 이후엔 미완료 알림).

@@ -1673,6 +1673,9 @@ class BacktestApp(App):
         return tuple(min(limit, max(0, int(self.cap_in[k].text or 1))) for k, limit in (("delay", 20), ("slip", 10)))
 
     def _run_trading(self, *_):
+        if self.run_btn.disabled:
+            self._notice("계산이 끝난 뒤 눌러 주세요.")
+            return
         if self.trade_run.disabled:
             return
         if not self._commit_range(1):
@@ -1830,8 +1833,10 @@ class BacktestApp(App):
                     base, saved, frozen = res, self._saved_opts(), self._load_frozen()
                     res = unified.apply_opts(base, unified.opts_for(base, saved, frozen))
                     res["base"] = base
+                res["range"] = (start or None, end or None)      # 레포트도 같은 구간을 다시 재현한다
                 if per:
-                    res["bot_note"] = self._export_bot(runs, delay, slip)
+                    res["bot_note"] = ("봇 파일 유지 (구간 계산으로는 갱신하지 않음)" if start or end
+                                       else self._export_bot(runs, delay, slip))
                 say("조합 순위 계산 중")
                 res["hidden_rows"] = [r for r in res["rows"] if r["key"] in HIDDEN_KEYS]     # 랭킹 점검에는 포함
                 res["rows"] = [r for r in res["rows"] if r["key"] not in HIDDEN_KEYS]
@@ -1980,6 +1985,10 @@ class BacktestApp(App):
         self._mark_selected()
         if res and res.get("bot_note"):
             self.trade_body.add_widget(_wrap(res["bot_note"], 12, C_MUTED))
+        if res and res.get("bad_files"):
+            files = res["bad_files"]
+            note = "손상 자료: " + " / ".join(files[:5]) + (" 외 %d건" % (len(files) - 5) if len(files) > 5 else "")
+            self.trade_body.add_widget(_wrap(note, 12, C_MUTED))
         if res and (res["skipped"] or res["errors"]):
             note = "계산 제외: %s" % ", ".join(sorted(set(res["skipped"]) | set(res["errors"])))
             self.trade_body.add_widget(_wrap(note, 12, C_MUTED))
@@ -2830,7 +2839,11 @@ class BacktestApp(App):
 
     def _raw(self, res):
         """옵션 적용 전 기록. 판정·상세분석은 이중 적용을 피해 원본으로 한다."""
-        return dict(res, recs=res["base"]["recs"]) if "base" in res else res
+        if "base" not in res:
+            return res
+        import analysis as gate
+        held = gate.with_hold(res["base"])      # 적용값과 같게 채택한 최소보유 위에서 판정
+        return dict(res, recs=held["recs"], hold=held["hold"])
 
     def _toggle_chase(self, key, name, best, opt):
         ck = self._chase_key(key)          # 자동 -> 수동 적용 -> 수동 해제 -> 자동
@@ -3537,6 +3550,9 @@ class BacktestApp(App):
 
     # --- 실행
     def on_run(self, *_):
+        if self.trade_run.disabled:
+            self._notice("계산이 끝난 뒤 눌러 주세요.")
+            return
         path = self.path
         if not os.path.exists(path):
             self.set_status("파일이 없습니다: %s" % path)
@@ -4648,6 +4664,89 @@ class BacktestApp(App):
         b.bind(on_release=lambda *_: self.stop())
         box.add_widget(b)
         Popup(title="불러오기 완료", content=box, size_hint=(0.9, 0.45), auto_dismiss=False).open()
+
+    # --- 국면 판정용 일봉 CSV 불러오기 (전략 탐색·검증 리포트)
+    def pick_daily(self, *_):
+        if platform != "android":
+            self._browse_daily()
+            return
+        try:
+            from jnius import autoclass
+            from android import activity
+            Intent = autoclass("android.content.Intent")
+            intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+            intent.addCategory(Intent.CATEGORY_OPENABLE)
+            intent.setType("*/*")
+            self._java()                                  # 결과를 받기 전에 자바 클래스를 준비
+            activity.bind(on_activity_result=self._on_daily_pick)
+            self._picking = True
+            autoclass("org.kivy.android.PythonActivity").mActivity.startActivityForResult(intent, 4246)
+        except Exception as e:
+            traceback.print_exc()
+            self._picking = False
+            self._notice("파일 선택창을 열지 못했습니다: %s" % e)
+
+    def _browse_daily(self):
+        from kivy.uix.popup import Popup
+        from kivy.uix.filechooser import FileChooserListView
+        fc = FileChooserListView(path=HERE, filters=["*.csv"])
+        box = BoxLayout(orientation="vertical", spacing=dp(8))
+        box.add_widget(fc)
+        pop = Popup(title="일봉 CSV 선택", content=box, size_hint=(.96, .9))
+
+        def choose(*_):
+            if fc.selection:
+                pop.dismiss()
+                self._load_daily(fc.selection[0])
+        b = _btn("선택", C_BLUE, size_hint_y=None, height=dp(48))
+        b.bind(on_release=choose)
+        box.add_widget(b)
+        pop.open()
+
+    def _on_daily_pick(self, request, result, intent):
+        if request != 4246:
+            return
+        try:
+            from android import activity
+            activity.unbind(on_activity_result=self._on_daily_pick)
+        except Exception:
+            pass
+        uri = intent.getData() if result == -1 and intent is not None else None
+        Clock.schedule_once(lambda dt: self._load_daily(uri))
+
+    def _load_daily(self, source):
+        """source = 파일 경로(PC) 또는 안드로이드 URI."""
+        self._picking = False
+        if source is None:
+            return
+        temp = os.path.join(self.user_data_dir, "daily_pick.csv")
+        try:
+            import guide_report
+            if not isinstance(source, str):
+                jv = self._java()
+                resolver = jv["Activity"].mActivity.getContentResolver()
+                stream = resolver.openInputStream(source)
+                try:
+                    try:                                          # Android 10+
+                        out = jv["Out"](temp)
+                        try:
+                            jv["FileUtils"].copy(stream, out)
+                        finally:
+                            out.close()
+                    except Exception:                             # 대체: java.nio.file.Files
+                        stream.close()
+                        stream = resolver.openInputStream(source)
+                        jv["Files"].copy(stream, jv["Paths"].get(temp), jv["Opt"].REPLACE_EXISTING)
+                finally:
+                    stream.close()
+            got = guide_report.save_daily(self.user_data_dir, temp if not isinstance(source, str) else source)
+            self._notice("일봉 %d일(%s ~ %s)을 불러왔습니다." % got)
+        except Exception as e:
+            traceback.print_exc()
+            self._notice("일봉 불러오기 실패: %s" % e)
+        finally:
+            if os.path.exists(temp):
+                os.remove(temp)
 
     # --- 분석 엑셀 불러오기 (저장해 둔 결과를 화면에서 보기. 계산 저장분은 바꾸지 않는다)
     def pick_report(self, *_):

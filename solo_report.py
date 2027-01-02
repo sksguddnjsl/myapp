@@ -173,10 +173,11 @@ def make(path, info, cond, key, judged=None, filters=None, doc=None, errors=None
 
     doc.text("%s 종합레포트" % name, 32, None, 80, True)
     refs = _ref_amounts(info, dates)
-    flat = [v[i] / k * 1e6 / r if r else v[i] for i, r in enumerate(refs)]       # 매일 1회 100만원 정액
-    sizes = [r * k for r in refs if r]
+    flat = v                                            # 손익은 이미 날마다 100만원 정액 기준
+    real = [v[i] * (r or 0) / 1e6 for i, r in enumerate(refs)]      # 실제 3주를 샀다면
+    sizes = [r for r in refs if r]
     doc.note("%s · %s · 1회 평균 100만원%s" % (datetime.date.today(), cond,
-             "(실제 %s~%s원)" % (won(min(sizes)), won(max(sizes))) if sizes else ""))
+             "(실제 3주 %s~%s원)" % (won(min(sizes)), won(max(sizes))) if sizes else ""))
 
     doc.h("1. 요약")
     if period_note:
@@ -226,15 +227,15 @@ def make(path, info, cond, key, judged=None, filters=None, doc=None, errors=None
                      "%d / %d" % (sum(v[i] > 0 for i in idx), sum(v[i] < 0 for i in idx))])
     table(["월", "일수", "손익", "2일 제외", "하루 평균", "거래", "승률", "흑자/적자일"], rows)
 
-    doc.h("3.1 1회 100만원 정액 환산", 2)
+    doc.h("3.1 정액 100만원과 실제 3주 비교", 2)
     rows = []
     for m in sorted({d[:7] for d in dates}) + [None]:
         idx = [i for i, d in enumerate(dates) if m is None or d.startswith(m)]
-        amounts = [refs[i] * k for i in idx if refs[i]]
+        amounts = [refs[i] for i in idx if refs[i]]
         rows.append([m or "합계", won(sum(amounts) / len(amounts)) if amounts else "-", won(sum(v[i] for i in idx)),
-                     won(sum(flat[i] for i in idx)), won(sum(flat[i] for i in idx) / len(idx))])
-    table(["월", "평균 1회 투입", "표시 손익", "정액 손익", "정액 하루 평균"], rows)
-    doc.note("표시 손익은 전 기간 평균 투입액 기준(화면과 같음)이라 지수가 높던 때의 비중이 큽니다.")
+                     won(sum(real[i] for i in idx)), won(sum(v[i] for i in idx) / len(idx))])
+    table(["월", "평균 3주 금액", "정액 손익", "실제 3주 손익", "정액 하루 평균"], rows)
+    doc.note("정액 손익은 화면과 같은 기준입니다. 실제 3주 손익은 지수가 높던 때의 비중이 큽니다.")
 
     total = lambda x: [round(sum(x[:i + 1]) / 1e4, 2) for i in range(len(x))]
     days = [d[5:] for d in dates]

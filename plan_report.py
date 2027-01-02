@@ -26,7 +26,15 @@ def replay(gate, res, folder, chase, flags=BOT_FILTERS):
         try:
             gate._set_filters(flags)
             tb.load_spec = no_spec
-            return tb.run_all(res["path"], delay=res["delay"], slip=res["slip"], cache_dir=folder, chase=chase)
+            start, end = res.get("range") or (None, None)
+            run = tb.run_all(res["path"], delay=res["delay"], slip=res["slip"], cache_dir=folder, chase=chase,
+                             start=start, end=end)
+            shown = res.get("all", res).get("market")
+            if shown:                        # 화면에서 잘라 본 날짜만 남긴다
+                dates = {d["date"] for d in shown}
+                run = dict(run, market=[d for d in run["market"] if d["date"] in dates],
+                           recs={d: r for d, r in run["recs"].items() if d in dates})
+            return run
         finally:
             tb.load_spec = load
             load(folder)
@@ -68,6 +76,7 @@ def prepare(gate, res, data, folder, chase_off=(), saved=None, frozen=None, keep
     chase = bool(res.get("chase"))
     raw = _current(gate, runs, chase, off)
     if "base" in res:                   # 화면 결과에 매매옵션이 적용돼 있다
+        raw = gate.with_hold(raw)       # 리포트의 옵션 판정도 적용값과 같은 기록으로
         opts = gate.opts_for(raw, saved, frozen)
         runs = {c: gate.apply_opts(r, opts) for c, r in runs.items()}
     now = _current(gate, runs, chase, off)
@@ -367,7 +376,8 @@ def make(path, info, cond):
         use = tag if tag in ("ON", "OFF") else info["state"].get(key)
         if not key.startswith("M:"):
             try:
-                judged = gate.judge(replay(gate, res, folder, use == "ON") if use in ("ON", "OFF") else info["raw"], key)
+                src = replay(gate, res, folder, use == "ON") if use in ("ON", "OFF") else info["raw"]
+                judged = gate.judge(gate.with_hold(src) if info["options"] else src, key)
             except Exception:
                 traceback.print_exc()
             try:

@@ -14,7 +14,7 @@ END = ".trading_cache.pkl"
 SETTINGS = ("filters.json", "filters_by_key.json", "opt_apply.json", "opt_frozen.json", "detail_opts.json",
             "capital.json", "chase_off.json", "night_opt.json", "added.json", "adopted_local.json",
             "rank_exclude.json", "bt_history.json",
-            "spec_by_key.json")
+            "spec_by_key.json", "guide_frozen.json", "guide_log.json", "guide_candidates.json")
 
 
 class _Plain(pickle.Unpickler):
@@ -43,6 +43,41 @@ def _write(path, blob):
 
 
 REPLAY_CODE = ("trading_bridge.py", "main_trading.py", "strategies.py")
+
+
+def _merge_candidates(mine, theirs):
+    """동결 후보·확정 판정 기록을 합친다. 예전 백업을 복원해도 판정 기록이 지워지지 않게(판정은 1회)."""
+    out = {}
+    for i in mine + theirs:                              # 지금 앱의 항목을 우선한다
+        key = (i["cell"], i["goal"], i["name"], i["frozen"])
+        if key not in out:
+            out[key] = dict(i)
+        elif not out[key]["result"]:
+            out[key]["result"] = i["result"]
+    latest = {}
+    for i in sorted(out.values(), key=lambda i: i["frozen"]):
+        if not i["replaced"]:
+            old = latest.get((i["cell"], i["goal"]))
+            if old:
+                old["replaced"] = i["frozen"]            # 한 칸의 판정 대상은 하나
+            latest[i["cell"], i["goal"]] = i
+    return list(out.values())
+
+
+def _merge_log(mine, theirs):
+    """탐색 로그는 합집합(N 이 줄지 않게)."""
+    old = [r for r in theirs.get("runs", []) if r not in mine.get("runs", [])]
+    return {"rules": list(dict.fromkeys(mine.get("rules", []) + theirs.get("rules", []))),
+            "runs": sorted(old + mine.get("runs", []), key=lambda r: r.get("일시", "")),
+            "params": dict(theirs.get("params", {}), **mine.get("params", {}))}
+
+
+def _merge_frozen(mine, theirs):
+    """동결 이력 병합. 같은 날은 지금 앱의 항목이 뒤(현재 기준)."""
+    return sorted([x for x in theirs if x not in mine] + mine, key=lambda x: x["동결일"])
+
+
+MERGE = {"guide_candidates.json": _merge_candidates, "guide_log.json": _merge_log, "guide_frozen.json": _merge_frozen}
 
 
 def code_stamp(here, names=REPLAY_CODE):
@@ -126,8 +161,11 @@ def restore(data_dir, src, here):
             elif n in SETTINGS:
                 blob = z.read(n)
                 try:
-                    json.loads(blob.decode("utf-8"))      # 깨진 설정 파일은 건너뛴다
-                except ValueError:
+                    got = json.loads(blob.decode("utf-8"))      # 깨진 설정 파일은 건너뛴다
+                    if n in MERGE and os.path.exists(path):
+                        with open(path, encoding="utf-8") as f:
+                            blob = json.dumps(MERGE[n](json.load(f), got), ensure_ascii=False).encode("utf-8")
+                except (ValueError, KeyError, TypeError, AttributeError):
                     continue
                 _write(path, blob)
                 settings += 1

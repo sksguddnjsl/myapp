@@ -261,24 +261,54 @@ def _speed_up(m):
 _closes = {}
 _etf_close = {}          # (v47) {날짜: {"k200", "inv"}} 15:30 단일가 = 15:25 전량청산 체결가
 
-def load_data(path, progress=None, cache_dir=None):
-    """엑셀(통합_일별자료) 또는 봇의 day 폴더 -> {날짜: [표본]}"""
+def _read_points(path):
+    """표본 파일 하나 -> (표본, 건너뛴 줄 수). 같은 시각은 마지막 것만(봇의 저널 읽기와 같음). 파일이 깨졌으면 예외."""
+    rows, skipped = [], 0
+    with open(path, encoding="utf-8") as f:
+        if path.endswith(".json"):
+            rows = json.load(f).get("points") or []
+        else:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    p = json.loads(line)
+                except ValueError:
+                    skipped += 1
+                    continue
+                if not isinstance(p, dict) or "t" in p:      # "t" 없는 줄은 _meta 등 정보 줄
+                    rows.append(p)
+    pts = {}
+    for p in rows:
+        try:
+            _h, _m, _s = map(int, p["t"].split(":"))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            skipped += 1
+            continue
+        pts[p["t"]] = p
+    return list(pts.values()), skipped
+
+def load_data(path, progress=None, cache_dir=None, bad=None):
+    """엑셀(통합_일별자료) 또는 봇의 day 폴더 -> {날짜: [표본]}. bad 목록에는 깨진 파일·줄 안내를 담는다."""
     days = {}
     if os.path.isdir(path):
-        pre = "intraday_similarity_history_"
+        pre, broken = "intraday_similarity_history_", []
         for name in sorted(os.listdir(path)):          # .json 다음 .jsonl(저널)이 덮어씀
             if not (name.startswith(pre) and name.endswith((".json", ".jsonl"))):
                 continue
-            ds, pts = name[len(pre):].split(".")[0], []
-            with open(os.path.join(path, name), encoding="utf-8") as f:
-                if name.endswith(".json"):
-                    pts = json.load(f).get("points") or []
-                else:
-                    for line in f:
-                        try: p = json.loads(line)
-                        except ValueError: continue
-                        if "t" in p: pts.append(p)
-            if pts: days[ds] = pts
+            ds = name[len(pre):].split(".")[0]
+            try:
+                pts, skipped = _read_points(os.path.join(path, name))
+            except (OSError, ValueError, TypeError, AttributeError):
+                broken.append((ds, name))
+                continue
+            if skipped and bad is not None:
+                bad.append("%s: %d줄 건너뜀" % (name, skipped))
+            if pts:
+                days[ds] = pts
+        if bad is not None:
+            bad.extend("%s: 읽기 실패(%s)" % (name, "같은 날짜의 다른 파일 사용" if ds in days else "그 날짜 제외")
+                       for ds, name in broken)
     else:
         raw = core.load_cached(path, cache_dir=cache_dir or os.path.dirname(os.path.abspath(path)), progress=progress)
         keys = ("prsn", "frgn", "orgn", "idx", "k200", "inv")
@@ -320,20 +350,28 @@ def _live_fills(m):
     - 마감 청산 = 15:25 시장가 -> 15:30 종가 단일가 = 공식 종가"""
     keep = m._rb_in_halt, m._rb_open, m._rb_close
     keep_run, keep_flow = m._rb_run_changes, m._flow_same
-    sized = [False, 0]          # 분할 비중 전략 실행 중인지, 마지막으로 사려는 방향
+    sized = [False, 0, None]    # 분할 비중 전략 실행 중인지, 마지막으로 사려는 방향, 표본 시각
+
+    def chasing(points, tss, at):
+        first = next((p["idx"] for p in points if p.get("idx")), None)
+        now = m._rb_px_at(points, tss, at, "idx")
+        return bool(first and now) and (now / first - 1) * 10000 >= CHASE_BP - 1e-9
 
     def run_(points, tss, halts, hist, spec=None):
         before = sized[0]
-        sized[0] = bool(_flt[0]) and (spec or {}).get("kind") in ("pce", "ramp")
+        sized[0], sized[2] = (spec or {}).get("kind") in ("pce", "ramp"), tss
         try:
             return keep_run(points, tss, halts, hist, spec)
         finally:
             sized[0] = before
 
     def flow_(points, t):       # 분할 비중 전략은 신규 진입 때만 판정(비중 줄이기는 막지 않음)
-        if sized[0] and not _own[0] and not strategies.filtered_target(
-                sized[1], 0, *_channel_at(m, points, resume(points, t)), _flt[0]):
-            return True
+        if sized[0] and not _own[0]:
+            at = resume(points, t)
+            if _flt[0] and not strategies.filtered_target(sized[1], 0, *_channel_at(m, points, at), _flt[0]):
+                return True
+            if _chase[0] and sized[1] > 0 and chasing(points, sized[2], at):
+                return True
         return keep_flow(points, t)
     spans = {}
     halt_spans = m._rb_halt_spans
@@ -349,11 +387,9 @@ def _live_fills(m):
         sized[1] = d
         if _flt[0] and not sized[0] and not _own[0] and not strategies.filtered_target(d, 0, *_channel_at(m, points, at), _flt[0]):
             return None
-        if _chase[0] and d > 0:
-            first = next((p["idx"] for p in points if p.get("idx")), None)
-            now = m._rb_px_at(points, tss, at, "idx")
-            if first and now and (now / first - 1) * 10000 >= CHASE_BP - 1e-9:
-                return None
+        # 분할 비중 전략은 여기서 막으면 비중 줄이기까지 취소되므로 신규 진입(flow_)에서만 판정
+        if _chase[0] and d > 0 and not sized[0] and chasing(points, tss, at):
+            return None
         return keep[1](points, tss, at, d, mult)
 
     def close_(points, tss, pos, slot, final=False):
@@ -390,6 +426,15 @@ def _turnover(m, points, tss, tr, n):
         total += qty * (px or 0.0) / n
     return total
 
+def _trade_costs(m, points, tss, trades, k):
+    """{"상품|진입|청산": 진입 원가(손익과 같은 환산)}. 당일 손실 중지의 기준 금액."""
+    out = {}
+    for s, i, o, q, _v in trades:
+        px = m._rb_px_at(points, tss, m._secs(i + ":59"), "k200" if s == "L" else "inv")
+        if px:
+            out["%s|%s|%s" % (s, i, o)] = q * px * k
+    return out
+
 def _per_day_basis(m, data, days, cap):
     """(v47) 날짜별 3주 금액이 다르므로, 매일 같은 금액(cap)을 넣은 손익으로 환산한다."""
     out = {}
@@ -398,6 +443,7 @@ def _per_day_basis(m, data, days, cap):
         n = m._rb_ref_notional(points, tss, m._open_shift_sec(ds))
         k = cap / n if n else 1.0
         out[ds] = {key: dict(r, pnl=r["pnl"] * k, long=r.get("long", 0) * k, inv=r.get("inv", 0) * k,
+                             cost=_trade_costs(m, points, tss, r.get("raw") or r.get("tr", []), k),
                              turn=_turnover(m, points, tss, r.get("tr", []), n),
                              tr=[[s, i, o, q, v * k] for s, i, o, q, v in r.get("tr", [])],
                              **({"raw": [[s, i, o, q, v * k] for s, i, o, q, v in r["raw"]]} if "raw" in r else {}))
@@ -645,25 +691,17 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False, s
     say = progress or (lambda s: None)
     _closes.clear()
     _etf_close.clear()
-    m, data = _load(), load_data(path, progress, cache_dir)
+    bad_files = []
+    m, data = _load(), load_data(path, progress, cache_dir, bad_files)
     m.FILTER_FLOW_SAME, m.FILTER_CONS_IDX = core.FILTER_FLOW_SAME, core.FILTER_CONS_IDX      # 화면 설정
     dates = sorted(d for d in data if d >= m.RB_DATA_START)
     if not dates:
-        raise ValueError("재현할 날짜가 없습니다: %s" % path)
+        raise ValueError("재현할 날짜가 없습니다: %s%s" % (path, "".join("\n" + x for x in bad_files[:5])))
     # 분석 구간: 재현은 구간 안의 날짜만 돈다. 전일 이력(_a8_prior_days)은 전체 날짜(dates)를 쓴다.
     replay = [d for d in dates if (not start or d >= start) and (not end or d <= end)]
     if not replay:
         raise ValueError("선택한 구간에 거래일이 없습니다: %s ~ %s" % (start or "처음", end or "끝"))
     docs = lambda d: {"date": d, "points": list(data.get(d, []))}
-    keep = m._load_similarity_history, m._a8_prior_days, m.RB_DELAY_SEC, m.RB_ADVERSE_TICKS
-    m.RB_DELAY_SEC, m.RB_ADVERSE_TICKS = delay * 60, {"kospi200": slip, "inverse": slip}
-    m._load_similarity_history = docs
-    m._a8_prior_days = lambda today: [d for d in dates if d < today]
-    restore = _live_fills(m)
-    _chase[0] = bool(chase)
-    _flt[0], _own[0] = _screen_filters(), False
-    _states.clear()
-    _prep.clear()
     days, mkt, sel, errors, used = {}, {}, {}, {}, 0
     prev_s15, order = None, sorted(data)
     extra = [k for k in m.V_VARIANTS if not k.startswith("sw") and k != "cb3"]
@@ -707,6 +745,15 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False, s
             chain.update((d + repr(data[d]) + repr(_etf_close.get(d))).encode())
     # 중간부터 시작하면 앞날 상태(CB3 선정·전일 손실)가 달라지므로 하루 결과는 전체 계산의 저장분과 섞지 않는다
     part = "" if replay[0] == dates[0] else "start:" + replay[0]
+    keep = m._load_similarity_history, m._a8_prior_days, m.RB_DELAY_SEC, m.RB_ADVERSE_TICKS
+    m.RB_DELAY_SEC, m.RB_ADVERSE_TICKS = delay * 60, {"kospi200": slip, "inverse": slip}
+    m._load_similarity_history = docs
+    m._a8_prior_days = lambda today: [d for d in dates if d < today]
+    restore = _live_fills(m)
+    _chase[0] = bool(chase)
+    _flt[0], _own[0] = _screen_filters(), False
+    _states.clear()
+    _prep.clear()
     try:
         for k, v in manual.items():
             m.S15.LEG_SPECS[k].update(v)
@@ -813,7 +860,8 @@ def run_all(path, progress=None, delay=1, slip=1, cache_dir=None, chase=False, s
     have = {r["key"] for r in rows} | {"similarity_top", "xadd", "swpre"}
     have |= {"similarity"} if "similarity" in have else set()
     result = {"delay": delay, "slip": slip, "days": used, "rows": rows, "skipped": sorted(want - have), "errors": errors,
-              "recs": days, "market": market, "capital": cap, "chase": bool(chase), "px": _minute_px(m, data, days)}
+              "recs": days, "market": market, "capital": cap, "chase": bool(chase), "px": _minute_px(m, data, days),
+              "bad_files": bad_files}
     _prep.clear()                    # 읽은 표본을 붙잡고 있지 않게 비운다
     return result
 
